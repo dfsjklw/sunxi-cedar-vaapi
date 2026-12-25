@@ -1,0 +1,28 @@
+[Unit]
+Description=CedarX VPU resident VA-API decoder daemon (Allwinner A527/sun55i)
+After=systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=cedar-vad
+Group=video
+SupplementaryGroups=video
+RuntimeDirectory=cedar-vad
+RuntimeDirectoryMode=0770
+ExecStart=/usr/local/bin/cedar-vad /run/cedar-vad/control.sock
+Restart=always
+RestartSec=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=1G
+DeviceAllow=/dev/cedar_dev rw
+DeviceAllow=/dev/dma_heap/system rw
+DeviceAllow=/dev/dma_heap/reserved rw
+
+[Install]
+WantedBy=multi-user.target

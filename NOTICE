@@ -1,0 +1,25 @@
+Third-Party Notices for sunxi-cedar-vaapi
+=========================================
+
+This project is licensed under the GNU Lesser General Public License v2.1
+or later (LGPL-2.1-or-later). See LICENSE for the full license text.
+
+1. shim/cedar_h264_ps.h
+   Adapted from rockchip-vaapi (src/bs.h, src/h264.h, src/h264.c).
+   Copyright (C) 2026 Eduardo García-Mádico Portabella <woodyst@gmail.com>
+   Upstream: https://github.com/woodyst/rockchip-vaapi
+             https://github.com/defcom5-rockchip/rockchip-vaapi
+   License: LGPL-2.1-or-later
+
+2. shim/cedar_hevc_ps.h, shim/cedar_hevc_ps.c
+   Adapted from defcom5-rockchip/rockchip-vaapi (src/hevc.h, src/hevc.c).
+   Copyright (C) 2026 defcom5-rockchip
+   Upstream: https://github.com/defcom5-rockchip/rockchip-vaapi
+   License: LGPL-2.1-or-later
+
+Proprietary Vendor Libraries
+----------------------------
+This repository does NOT bundle Allwinner CedarX proprietary libraries or
+headers (libvdecoder.so, libvencoder.so, libMemAdapter.so, vdecoder.h,
+vencoder.h). Users obtain them separately from their board vendor package
+(e.g. libcedarc-dev).
