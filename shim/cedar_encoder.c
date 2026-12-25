@@ -26,6 +26,8 @@ typedef struct {
     int w, h;
     int stride;             /* surface stride (16-aligned width), 0 until first frame */
     int fps, bitrate, gop;
+    int pending_bitrate;
+    int pending_fps;
     int inited;
     int codec;              /* VENC_CODEC_H264 / VENC_CODEC_H265 */
     int sps_sent;
@@ -210,7 +212,12 @@ static CedarEnc *enc_create(int w, int h, int bitrate, int fps, int gop, int cod
 
     if (dbg()) fprintf(stderr, "enc: calling VideoEncCreate codec=%d\n", codec);
     e->enc = g_venc.create(codec);
-    if (!e->enc) { fprintf(stderr, "cedar_va: encode: VideoEncCreate failed\n"); free(e); return NULL; }
+    if (!e->enc) {
+        fprintf(stderr, "cedar_va: encode: VideoEncCreate failed\n");
+        if (e->mo && e->mo->close) e->mo->close();
+        free(e);
+        return NULL;
+    }
     e->inited = 0;
     e->frames = 0;
     e->sps_sent = 0;
@@ -231,10 +238,15 @@ static void enc_destroy(CedarEnc *e)
 
 static void enc_update_seq(CedarEnc *e, int bitrate, int fps, int gop)
 {
-    /* Only record the values: they are applied by enc_ensure_init(). */
     if (!e) return;
-    if (bitrate > 0) e->bitrate = bitrate;
-    if (fps > 0) e->fps = fps;
+    if (bitrate > 0) {
+        if (e->inited && bitrate != e->bitrate) e->pending_bitrate = bitrate;
+        e->bitrate = bitrate;
+    }
+    if (fps > 0) {
+        if (e->inited && fps != e->fps) e->pending_fps = fps;
+        e->fps = fps;
+    }
     if (gop > 0) e->gop = gop;
 }
 
@@ -291,6 +303,16 @@ static int enc_frame(CedarEnc *e, DSurface *sf, DBuffer *coded, int force_idr)
     if (e->dying) return -1;
     if (sf->stride) e->stride = (int) sf->stride;
     if (enc_ensure_init(e) != 0) return -1;
+    if (e->pending_bitrate > 0) {
+        int br = e->pending_bitrate;
+        e->pending_bitrate = 0;
+        g_venc.set(e->enc, VENC_IndexParamBitrate, &br);
+    }
+    if (e->pending_fps > 0) {
+        int fr = e->pending_fps;
+        e->pending_fps = 0;
+        g_venc.set(e->enc, VENC_IndexParamFramerate, &fr);
+    }
     if (sf->fd < 0) return -1;
     if (coded->size < sizeof(VACodedBufferSegment) + 64) return -1;
 

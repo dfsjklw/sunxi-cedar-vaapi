@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: LGPL-2.1-or-later */
 #ifndef CEDAR_IPC_H
 #define CEDAR_IPC_H
 
@@ -14,9 +13,14 @@
 #define CEDAR_VA_FULL_AU    0x1001u
 
 /* CedarMsg.flags bits */
-#define CEDAR_FLAG_LEASE     (1 << 0) /* Client sends CEDAR_OP_RELEASE when done with copy-out dma-buf */
-#define CEDAR_FLAG_ANY_READY (1 << 1) /* Deliver oldest ready frame regardless of requested token */
-#define CEDAR_FLAG_NONBLOCK  (1 << 2) /* Do not pump VPU on SYNC; only deliver already-queued frame */
+#define CEDAR_FLAG_LEASE      (1 << 0) /* Client sends CEDAR_OP_RELEASE when done with copy-out dma-buf */
+#define CEDAR_FLAG_ANY_READY  (1 << 1) /* Deliver oldest ready frame regardless of requested token */
+#define CEDAR_FLAG_NONBLOCK   (1 << 2) /* Do not pump VPU on SYNC; only deliver already-queued frame */
+#define CEDAR_FLAG_DIRECT_CUR (1 << 3) /* Copy freshest ready frame directly into registered m.surface */
+#define CEDAR_FLAG_DIRECT_TOK (1 << 4) /* Copy each ready frame into registered surface matching its token */
+
+/* CedarReply.reserved[3] bits */
+#define CEDAR_REPLY_DIRECT    (1u << 0) /* Frame written directly into registered client surface (no fd) */
 
 enum cedar_op {
     CEDAR_OP_HELLO = 1,
@@ -28,7 +32,17 @@ enum cedar_op {
      * frames become available.  The session cannot decode after this; the
      * daemon rebuilds the decoder on the next CEDAR_OP_DECODE. */
     CEDAR_OP_FLUSH = 6,
+    /* Pre-register a client-owned dma-buf (sent via SCM_RIGHTS) so cedar-vad
+     * can copy decoded frames directly into it, avoiding a second copy. */
+    CEDAR_OP_REG_SURFACE = 7,
+    CEDAR_OP_UNREG_SURFACE = 8,
 };
+
+typedef struct {
+    uint32_t size;
+    uint32_t stride;
+    uint32_t uv_offset;
+} CedarSurfaceInfo;
 
 enum cedar_codec {
     CEDAR_CODEC_H264 = 1,

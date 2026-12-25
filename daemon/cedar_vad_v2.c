@@ -67,6 +67,7 @@
  * runaway.  Stale frames are dropped by the TTL below, which is what keeps a
  * wedged session from pinning memory for minutes. */
 #define MAX_LIVE_FRAMES 128
+#define MAX_REG_SURFS 64
 #define POOL_MAX 32
 #define MAX_LEASED_COPY 48
 /* Undelivered frames older than this can no longer be useful to a 60 fps
@@ -91,6 +92,23 @@ typedef struct {
     uint8_t *map;
     uint32_t size;
 } PoolBuf;
+
+typedef struct {
+    int used;
+    int32_t surface_id;
+    int fd;
+    uint8_t *map;
+    int width;
+    int height;
+    uint32_t size;
+    uint32_t stride;
+    uint32_t uv_offset;
+} RegSurf;
+
+typedef struct {
+    int64_t token;
+    int32_t surface_id;
+} TokSurf;
 
 typedef struct {
     int64_t token;
@@ -157,6 +175,10 @@ typedef struct {
     int pool_n;
     uint32_t pool_hits;
     uint32_t pool_misses;
+    uint32_t direct_copied;
+    RegSurf reg[MAX_REG_SURFS];
+    TokSurf tok_surf[MAX_REG_SURFS];
+    int tok_surf_pos;
     FrameOut out[MAX_OUT];
 } Session;
 
@@ -307,6 +329,85 @@ static void pool_clear(Session *s)
         s->pool[i].size = 0;
     }
     s->pool_n = 0;
+}
+
+static RegSurf *find_reg_surf(Session *s, int32_t surface_id)
+{
+    for (int i = 0; i < MAX_REG_SURFS; i++) {
+        if (s->reg[i].used && s->reg[i].surface_id == surface_id)
+            return &s->reg[i];
+    }
+    return NULL;
+}
+
+static void reg_remove(Session *s, int32_t surface_id)
+{
+    for (int i = 0; i < MAX_REG_SURFS; i++) {
+        if (s->reg[i].used && s->reg[i].surface_id == surface_id) {
+            if (s->reg[i].map) munmap(s->reg[i].map, s->reg[i].size);
+            if (s->reg[i].fd >= 0) close(s->reg[i].fd);
+            memset(&s->reg[i], 0, sizeof(s->reg[i]));
+            s->reg[i].fd = -1;
+        }
+    }
+}
+
+static void reg_clear(Session *s)
+{
+    for (int i = 0; i < MAX_REG_SURFS; i++) {
+        if (s->reg[i].used) {
+            if (s->reg[i].map) munmap(s->reg[i].map, s->reg[i].size);
+            if (s->reg[i].fd >= 0) close(s->reg[i].fd);
+            memset(&s->reg[i], 0, sizeof(s->reg[i]));
+            s->reg[i].fd = -1;
+        }
+    }
+    memset(s->tok_surf, 0, sizeof(s->tok_surf));
+    s->tok_surf_pos = 0;
+}
+
+static int reg_add(Session *s, int32_t surface_id, int fd, int width, int height,
+                   uint32_t size, uint32_t stride, uint32_t uv_offset)
+{
+    if (fd < 0 || size == 0 || stride == 0 || width <= 0 || height <= 0) {
+        if (fd >= 0) close(fd);
+        return -1;
+    }
+    reg_remove(s, surface_id);
+    int slot = -1;
+    for (int i = 0; i < MAX_REG_SURFS; i++) {
+        if (!s->reg[i].used) { slot = i; break; }
+    }
+    if (slot < 0) { close(fd); return -1; }
+    uint8_t *map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) { close(fd); return -1; }
+    s->reg[slot].used = 1;
+    s->reg[slot].surface_id = surface_id;
+    s->reg[slot].fd = fd;
+    s->reg[slot].map = map;
+    s->reg[slot].width = width;
+    s->reg[slot].height = height;
+    s->reg[slot].size = size;
+    s->reg[slot].stride = stride;
+    s->reg[slot].uv_offset = uv_offset;
+    return 0;
+}
+
+static void tok_surf_record(Session *s, int64_t token, int32_t surface_id)
+{
+    int idx = s->tok_surf_pos % MAX_REG_SURFS;
+    s->tok_surf[idx].token = token;
+    s->tok_surf[idx].surface_id = surface_id;
+    s->tok_surf_pos = (s->tok_surf_pos + 1) % MAX_REG_SURFS;
+}
+
+static int32_t tok_surf_lookup(Session *s, int64_t token)
+{
+    for (int i = 0; i < MAX_REG_SURFS; i++) {
+        if (s->tok_surf[i].token == token && s->tok_surf[i].surface_id != 0)
+            return s->tok_surf[i].surface_id;
+    }
+    return 0;
 }
 
 static uint64_t now_ns(void);
@@ -517,6 +618,68 @@ static int store_picture(Session *s, VideoPicture *pic)
     return r;
 }
 
+static int copy_picture_to_reg(Session *s, VideoPicture *pic, RegSurf *dst)
+{
+    if (!pic || !dst || !dst->map || dst->fd < 0 ||
+        pic->nBufFd < 0 || !pic->pData0 || !pic->pData1) {
+        s->copy_errors++;
+        return -1;
+    }
+    uint64_t t0 = now_ns();
+    int src_stride = pic->nLineStride;
+    int copy_w = pic->nWidth < dst->width ? pic->nWidth : dst->width;
+    int copy_h = pic->nHeight < dst->height ? pic->nHeight : dst->height;
+    if (copy_w > src_stride) copy_w = src_stride;
+    if (copy_w > (int)dst->stride) copy_w = (int)dst->stride;
+    if (src_stride <= 0 || copy_w <= 0 || copy_h <= 0) {
+        s->copy_errors++;
+        return -1;
+    }
+    uint32_t dst_stride = dst->stride;
+    uint32_t dst_uv = dst->uv_offset;
+    struct dma_buf_sync sync;
+    memset(&sync, 0, sizeof(sync));
+    uint64_t tc = now_ns();
+    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+    ioctl(pic->nBufFd, DMA_BUF_IOCTL_SYNC, &sync);
+    size_t y_bytes = (size_t)dst_stride * (size_t)copy_h;
+    size_t uv_bytes = (size_t)dst_stride * (size_t)(copy_h / 2);
+    if (src_stride == (int)dst_stride &&
+        y_bytes <= dst->size &&
+        dst_uv + uv_bytes <= dst->size) {
+        memcpy(dst->map, pic->pData0, y_bytes);
+        memcpy(dst->map + dst_uv, pic->pData1, uv_bytes);
+    } else {
+        for (int r = 0; r < copy_h; r++) {
+            size_t off = (size_t)r * dst_stride;
+            if (off + (size_t)copy_w > dst->size) break;
+            memcpy(dst->map + off, pic->pData0 + (size_t)r * src_stride, (size_t)copy_w);
+        }
+        for (int r = 0; r < copy_h / 2; r++) {
+            size_t off = (size_t)dst_uv + (size_t)r * dst_stride;
+            if (off + (size_t)copy_w > dst->size) break;
+            memcpy(dst->map + off, pic->pData1 + (size_t)r * src_stride, (size_t)copy_w);
+        }
+    }
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+    ioctl(pic->nBufFd, DMA_BUF_IOCTL_SYNC, &sync);
+    s->mem_ns += now_ns() - tc;
+
+    memset(&sync, 0, sizeof(sync));
+    uint64_t ts = now_ns();
+    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+    ioctl(dst->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+    ioctl(dst->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    s->sync_ns += now_ns() - ts;
+
+    s->pics_out++;
+    s->direct_copied++;
+    s->delivered++;
+    s->copy_ns += now_ns() - t0;
+    return 0;
+}
+
 static int copy_picture(Session *s, VideoPicture *pic)
 {
     if (pic->nBufFd < 0 || !pic->pData0 || !pic->pData1) {
@@ -650,11 +813,11 @@ static void session_finish_stats(Session *s)
         double secs = s->start_ns ? (double)(now_ns() - s->start_ns) / 1e9 : 0.0;
         double fps = secs > 0.0 ? (double)s->aus_in / secs : 0.0;
         fprintf(stderr, "cedar-vad: session %dx%d done: fps=%.1f aus=%u pics=%u delivered=%u "
-                "zerocopy=%u copied=%u peak_held=%u peak_out=%u sync=%u/%u evicted=%u errors=%u rebuilt=%u "
+                "zerocopy=%u copied=%u direct=%u peak_held=%u peak_out=%u sync=%u/%u evicted=%u errors=%u rebuilt=%u "
                 "calls=%llu dec_ms=%llu copy_ms=%llu "
                 "(alloc=%llu map=%llu mem=%llu sync=%llu) pool=%u/%u deferred=%u no_pic=%d\n",
                 s->width, s->height, fps, s->aus_in, s->pics_out, s->delivered,
-                s->zero_copy, s->copied, s->peak_held, s->peak_out, s->sync_calls,
+                s->zero_copy, s->copied, s->direct_copied, s->peak_held, s->peak_out, s->sync_calls,
                 s->sync_misses, s->evicted, s->copy_errors, s->rebuilt,
                 (unsigned long long)s->dec_calls,
                 (unsigned long long)(s->dec_ns / 1000000),
@@ -678,7 +841,7 @@ static void session_finish_stats(Session *s)
         }
     }
     s->aus_in = s->pics_out = s->delivered = s->evicted = s->copy_errors = 0;
-    s->zero_copy = s->copied = s->held_pics = s->peak_held = s->peak_out = 0;
+    s->zero_copy = s->copied = s->direct_copied = s->held_pics = s->peak_held = s->peak_out = 0;
     s->sync_calls = s->sync_misses = 0;
     s->alloc_ns = s->map_ns = s->mem_ns = s->sync_ns = 0;
     s->pool_hits = s->pool_misses = 0;
@@ -969,6 +1132,95 @@ static int pump(Session *s, int64_t want, int max_calls, int budget_ms)
     return got;
 }
 
+static int pump_direct_cur(Session *s, RegSurf *dst, int64_t *out_tok,
+                           int max_calls, int budget_ms)
+{
+    int wrote = 0;
+    int idle = 0;
+    int last_data = -1;
+    VideoPicture *latest = NULL;
+    uint64_t deadline = now_ns() + (uint64_t)budget_ms * 1000000ull;
+    int vpu_locked = vpu_lock_acquire();
+    for (int i = 0; i < max_calls; i++) {
+        if (now_ns() > deadline) break;
+        uint64_t td = now_ns();
+        ve_op_begin(1);
+        int dr = cx.decode(s->dec, 0, 0, 0, 0);
+        ve_op_end();
+        s->dec_ns += now_ns() - td;
+        s->dec_calls++;
+        VideoPicture *pic;
+        int drained = 0;
+        while ((pic = cx.req_pic(s->dec, 0)) != NULL) {
+            if (latest) cx.ret_pic(s->dec, latest);
+            latest = pic;
+            drained++;
+        }
+        if (drained) { s->aus_since_pic = 0; s->last_pic_ns = now_ns(); }
+        int data = cx.data_size ? cx.data_size(s->dec, 0) : -1;
+        if (!drained && dr == VDECODE_RESULT_NO_BITSTREAM && data == last_data) {
+            if (++idle >= 4) break;
+        } else {
+            idle = 0;
+        }
+        last_data = data;
+    }
+    if (latest) {
+        *out_tok = latest->nPts;
+        if (copy_picture_to_reg(s, latest, dst) == 0) wrote = 1;
+        cx.ret_pic(s->dec, latest);
+    }
+    vpu_lock_release(vpu_locked);
+    return wrote;
+}
+
+static int pump_direct_tok(Session *s, int64_t *last_tok, int *fallback_queued,
+                           int max_calls, int budget_ms)
+{
+    int written = 0;
+    int idle = 0;
+    int last_data = -1;
+    *fallback_queued = 0;
+    uint64_t deadline = now_ns() + (uint64_t)budget_ms * 1000000ull;
+    int vpu_locked = vpu_lock_acquire();
+    for (int i = 0; i < max_calls; i++) {
+        if (now_ns() > deadline) break;
+        uint64_t td = now_ns();
+        ve_op_begin(1);
+        int dr = cx.decode(s->dec, 0, 0, 0, 0);
+        ve_op_end();
+        s->dec_ns += now_ns() - td;
+        s->dec_calls++;
+        VideoPicture *pic;
+        int drained = 0;
+        while ((pic = cx.req_pic(s->dec, 0)) != NULL) {
+            int32_t sid = tok_surf_lookup(s, pic->nPts);
+            RegSurf *dst = sid ? find_reg_surf(s, sid) : NULL;
+            if (dst) {
+                if (copy_picture_to_reg(s, pic, dst) == 0) {
+                    *last_tok = pic->nPts;
+                    written++;
+                }
+                cx.ret_pic(s->dec, pic);
+            } else {
+                store_picture(s, pic);
+                *fallback_queued = 1;
+            }
+            drained++;
+        }
+        if (drained) { s->aus_since_pic = 0; s->last_pic_ns = now_ns(); }
+        int data = cx.data_size ? cx.data_size(s->dec, 0) : -1;
+        if (!drained && dr == VDECODE_RESULT_NO_BITSTREAM && data == last_data) {
+            if (++idle >= 4) break;
+        } else {
+            idle = 0;
+        }
+        last_data = data;
+    }
+    vpu_lock_release(vpu_locked);
+    return written;
+}
+
 static int submit_au(Session *s, const uint8_t *data, size_t len, int64_t token);
 
 /* Drain the vendor reorder pipeline.  CedarX only emits the last few frames
@@ -1216,23 +1468,42 @@ static void *client_thread(void *arg)
     Session s;
     memset(&s, 0, sizeof(s));
     for (int i = 0; i < MAX_OUT; i++) s.out[i].fd = -1;
+    for (int i = 0; i < MAX_REG_SURFS; i++) s.reg[i].fd = -1;
     uint8_t *rx = malloc(sizeof(CedarMsg) + (4u << 20));
     if (!rx) { close(fd); return NULL; }
 
     for (;;) {
         CedarMsg m;
+        char cbuf[CMSG_SPACE(sizeof(int))];
         struct iovec iov = { .iov_base = rx, .iov_len = sizeof(CedarMsg) + (4u << 20) };
         struct msghdr msg;
         memset(&msg, 0, sizeof(msg));
         msg.msg_iov = &iov;
         msg.msg_iovlen = 1;
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
         ssize_t n = recvmsg(fd, &msg, 0);
-        if (n <= 0) break;
-        if ((size_t)n < sizeof(m)) break;
+        int in_fd = -1;
+        if (n > 0) {
+            for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                    memcpy(&in_fd, CMSG_DATA(c), sizeof(int));
+                }
+            }
+        }
+        if (n <= 0) { if (in_fd >= 0) close(in_fd); break; }
+        if ((size_t)n < sizeof(m)) { if (in_fd >= 0) close(in_fd); break; }
         memcpy(&m, rx, sizeof(m));
         if (m.magic != CEDAR_IPC_MAGIC || m.payload_len > (4u << 20) ||
-            (size_t)n < sizeof(m) + m.payload_len) break;
+            (size_t)n < sizeof(m) + m.payload_len) {
+            if (in_fd >= 0) close(in_fd);
+            break;
+        }
         uint8_t *payload = rx + sizeof(m);
+        if (m.op != CEDAR_OP_REG_SURFACE && in_fd >= 0) {
+            close(in_fd);
+            in_fd = -1;
+        }
 
         if (m.op == CEDAR_OP_HELLO) {
             /* Admission control: at most MAX_SESSIONS decoders at once.  The
@@ -1281,6 +1552,12 @@ static void *client_thread(void *arg)
                 send_reply(fd, CEDAR_REPLY_EAGAIN, NULL, 0, 0);
                 continue;
             }
+            int direct_cur = (m.flags & CEDAR_FLAG_DIRECT_CUR) != 0;
+            int direct_tok = (m.flags & CEDAR_FLAG_DIRECT_TOK) != 0;
+            int direct_wrote = 0;
+            int64_t direct_out_tok = 0;
+            int fallback_queued = 0;
+            RegSurf *direct_dst = direct_cur ? find_reg_surf(&s, m.surface) : NULL;
             int r = submit_au(&s, payload, m.payload_len, m.token);
             if (r == 0) {
                 if (s.aus_in == 0) {
@@ -1295,7 +1572,16 @@ static void *client_thread(void *arg)
                 s.aus_in++;
                 s.aus_since_pic++;
                 s.last_token = m.token;
-                pump(&s, m.token, MAX_PUMP, PUMP_BUDGET_DECODE_MS);
+                if (direct_dst) {
+                    direct_wrote = pump_direct_cur(&s, direct_dst, &direct_out_tok,
+                                                   MAX_PUMP, PUMP_BUDGET_DECODE_MS);
+                } else if (direct_tok) {
+                    tok_surf_record(&s, m.token, m.surface);
+                    direct_wrote = pump_direct_tok(&s, &direct_out_tok, &fallback_queued,
+                                                   MAX_PUMP, PUMP_BUDGET_DECODE_MS);
+                } else {
+                    pump(&s, m.token, MAX_PUMP, PUMP_BUDGET_DECODE_MS);
+                }
             }
             /* Poisoned decoder: AUs keep arriving but CedarX has not produced a
              * picture for a long time (typical after a VPU hiccup / decoder
@@ -1316,6 +1602,28 @@ static void *client_thread(void *arg)
                 fprintf(stderr, "cedar-vad: decode token=%lld pics=%u data=%d\n",
                         (long long)m.token, s.pics_out,
                         (s.dec && cx.data_size) ? cx.data_size(s.dec, 0) : -1);
+            if (direct_dst || (direct_tok && !fallback_queued)) {
+                CedarReply dr;
+                memset(&dr, 0, sizeof(dr));
+                dr.magic = CEDAR_IPC_MAGIC;
+                dr.version = CEDAR_IPC_VERSION;
+                if (direct_wrote > 0) {
+                    dr.status = CEDAR_REPLY_OK;
+                    dr.reserved[0] = (uint32_t)direct_out_tok;
+                    dr.reserved[1] = (uint32_t)((uint64_t)direct_out_tok >> 32);
+                    dr.reserved[2] = 0;
+                    dr.reserved[3] = CEDAR_REPLY_DIRECT;
+                } else {
+                    dr.status = CEDAR_REPLY_EAGAIN;
+                }
+                struct iovec diov = { .iov_base = &dr, .iov_len = sizeof(dr) };
+                struct msghdr dmsg;
+                memset(&dmsg, 0, sizeof(dmsg));
+                dmsg.msg_iov = &diov;
+                dmsg.msg_iovlen = 1;
+                while (sendmsg(fd, &dmsg, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+                continue;
+            }
             deliver(fd, &s, m.token, m.flags);
         } else if (m.op == CEDAR_OP_SYNC) {
             if (m.flags & CEDAR_FLAG_NONBLOCK) {
@@ -1383,14 +1691,30 @@ static void *client_thread(void *arg)
             } else {
                 send_reply(fd, CEDAR_REPLY_EAGAIN, NULL, 0, 0);
             }
+        } else if (m.op == CEDAR_OP_REG_SURFACE) {
+            if (in_fd >= 0 && m.payload_len >= sizeof(CedarSurfaceInfo)) {
+                CedarSurfaceInfo si;
+                memcpy(&si, payload, sizeof(si));
+                int rc = reg_add(&s, m.surface, in_fd, m.width, m.height,
+                                 si.size, si.stride, si.uv_offset);
+                send_reply(fd, rc == 0 ? CEDAR_REPLY_OK : CEDAR_REPLY_ERROR, NULL, 0, 0);
+            } else {
+                if (in_fd >= 0) close(in_fd);
+                send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
+            }
+        } else if (m.op == CEDAR_OP_UNREG_SURFACE) {
+            reg_remove(&s, m.surface);
+            send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
         } else if (m.op == CEDAR_OP_DESTROY) {
             session_clear(&s);
+            reg_clear(&s);
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
         } else {
             send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
         }
     }
     session_clear(&s);
+    reg_clear(&s);
     free(rx);
     close(fd);
     if (s.admitted) {

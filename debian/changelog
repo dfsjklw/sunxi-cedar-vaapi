@@ -1,3 +1,15 @@
+sunxi-cedar-vaapi (0.1.3) trixie; urgency=medium
+
+  * Eliminate exported_early double copy via CEDAR_OP_REG_SURFACE (SCM_RIGHTS
+    direct-write for both IPPP DIRECT_CUR and B-frame DIRECT_TOK paths).
+  * Reset sf->registered on daemon reconnect and bracket vaPutImage CPU uploads
+    with DMA_BUF_IOCTL_SYNC.
+  * Harden encoder: close memops on VideoEncCreate failure and support live
+    bitrate/framerate hot-update via VENC_IndexParamBitrate/Framerate.
+  * Add make test unit tests (tests/test_ps.c) and GitHub Actions CI.
+
+ -- dfsjklw <2606945861@qq.com>  Fri, 25 Dec 2026 13:05:00 +0800
+
 sunxi-cedar-vaapi (0.1.2) trixie; urgency=medium
 
   * Fix >1s Chromium surface-pool wraparound latency for low-latency IPPP

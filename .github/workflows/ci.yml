@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build & VA-API headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc make libva-dev dpkg-dev
+      - name: Run parameter-set unit tests
+        run: make test
+      - name: Validate debian/changelog
+        run: dpkg-parsechangelog --show-field Version

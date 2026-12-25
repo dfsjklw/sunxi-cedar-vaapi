@@ -123,6 +123,7 @@ typedef struct {
     int ntokens;
     int ready;
     int exported_early;    /* dma-buf allocated by ExportSurfaceHandle before decode */
+    int registered;        /* dma-buf fd pre-registered with cedar-vad for direct copy */
     int64_t leased_token;  /* zero-copy frame still owned by the daemon */
     VABufferID enc_buf;    /* coded buffer of the last asynchronous encode */
 } DSurface;
@@ -501,6 +502,33 @@ static int ipc_send(DState *s, CedarMsg *m, const void *payload, size_t len)
     return 0;
 }
 
+static int ipc_send_fd(DState *s, CedarMsg *m, const void *payload, size_t len, int send_fd)
+{
+    struct iovec iov[2] = {
+        { .iov_base = m, .iov_len = sizeof(*m) },
+        { .iov_base = (void *)payload, .iov_len = len },
+    };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = iov;
+    msg.msg_iovlen = len ? 2 : 1;
+    if (send_fd >= 0) {
+        msg.msg_control = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(c), &send_fd, sizeof(int));
+    }
+    while (sendmsg(s->sock, &msg, MSG_NOSIGNAL) < 0) {
+        if (errno == EINTR) continue;
+        return -1;
+    }
+    return 0;
+}
+
 /* Returns 0 on a reply, -1 on a broken connection, -2 on timeout.  A timeout
  * is what keeps a wedged daemon from blocking the client's decoder thread
  * forever: recvmsg() on a seqpacket socket has no natural deadline. */
@@ -580,6 +608,7 @@ static void shim_reset_stream(DState *s)
         }
         sf->ntokens = 0;
         sf->ready = 0;
+        sf->registered = 0;
         sf->leased_token = 0;
     }
     if (!s->await_idr)
@@ -611,7 +640,11 @@ static int ipc_connect(DState *s)
                 CedarReply r;
                 int rfd = -1;
                 if (ipc_recv_to(s, &r, &rfd, 1500) == 0) {
-                    if (r.status == 0) return 0;
+                    if (r.status == 0) {
+                        for (int j = 0; j < MAX_SURFACES; j++)
+                            s->surfaces[j].registered = 0;
+                        return 0;
+                    }
                     if (r.status == CEDAR_REPLY_BUSY) {
                         close(fd);
                         s->sock = -1;
@@ -898,8 +931,49 @@ static void release_token(DState *s, int64_t token)
     drop_frame(s, token);
 }
 
-static void release_surface(DState *s, DSurface *sf)
+static int register_surface(DState *s, VASurfaceID id, DSurface *sf)
 {
+    if (!s || s->sock < 0 || !sf || sf->fd < 0) return -1;
+    CedarSurfaceInfo si;
+    si.size = sf->size;
+    si.stride = sf->stride;
+    si.uv_offset = sf->uv_offset;
+    CedarMsg m;
+    memset(&m, 0, sizeof(m));
+    m.magic = CEDAR_IPC_MAGIC;
+    m.version = CEDAR_IPC_VERSION;
+    m.op = CEDAR_OP_REG_SURFACE;
+    m.surface = (int)id;
+    m.width = sf->width;
+    m.height = sf->height;
+    m.payload_len = (uint32_t)sizeof(si);
+    if (ipc_send_fd(s, &m, &si, sizeof(si), sf->fd) < 0) return -1;
+    CedarReply r; int rfd = -1;
+    if (ipc_recv_to(s, &r, &rfd, 1000) < 0) return -1;
+    if (rfd >= 0) close(rfd);
+    return r.status == CEDAR_REPLY_OK ? 0 : -1;
+}
+
+static void unregister_surface(DState *s, VASurfaceID id, DSurface *sf)
+{
+    if (!s || !sf || !sf->registered) return;
+    sf->registered = 0;
+    if (s->sock < 0) return;
+    CedarMsg m;
+    memset(&m, 0, sizeof(m));
+    m.magic = CEDAR_IPC_MAGIC;
+    m.version = CEDAR_IPC_VERSION;
+    m.op = CEDAR_OP_UNREG_SURFACE;
+    m.surface = (int)id;
+    if (ipc_send(s, &m, NULL, 0) == 0) {
+        CedarReply r; int rfd = -1;
+        if (ipc_recv_to(s, &r, &rfd, 200) == 0 && rfd >= 0) close(rfd);
+    }
+}
+
+static void release_surface(DState *s, VASurfaceID id, DSurface *sf)
+{
+    unregister_surface(s, id, sf);
     if (sf->leased_token) { release_token(s, sf->leased_token); sf->leased_token = 0; }
     for (int i = 0; i < sf->ntokens; i++) release_token(s, sf->tokens[i]);
     sf->ntokens = 0;
@@ -919,7 +993,7 @@ static VAStatus d_destroy_surfaces(VADriverContextP ctx, VASurfaceID *ids, int n
     for (int n = 0; n < num; n++) {
         DSurface *sf = surface(s, ids[n]);
         if (!sf) continue;
-        release_surface(s, sf);
+        release_surface(s, ids[n], sf);
         memset(sf, 0, sizeof(*sf));
         sf->fd = -1;
     }
@@ -1173,11 +1247,15 @@ static VAStatus d_begin_picture(VADriverContextP ctx, VAContextID id, VASurfaceI
     /* Releasing a surface means the caller is done with the frame it holds;
      * tell the daemon so it can recycle the vendor picture (zero-copy). */
     if (sf->leased_token) { release_token(s, sf->leased_token); sf->leased_token = 0; }
-    while (sf->ntokens > 0) {
-        release_token(s, sf->tokens[0]);
-        memmove(&sf->tokens[0], &sf->tokens[1],
-                (size_t)(sf->ntokens - 1) * sizeof(sf->tokens[0]));
-        sf->ntokens--;
+    if (sf->registered) {
+        sf->ntokens = 0;
+    } else {
+        while (sf->ntokens > 0) {
+            release_token(s, sf->tokens[0]);
+            memmove(&sf->tokens[0], &sf->tokens[1],
+                    (size_t)(sf->ntokens - 1) * sizeof(sf->tokens[0]));
+            sf->ntokens--;
+        }
     }
     sf->tokens[sf->ntokens++] = dc->cur_token;
     if (dbg()) fprintf(stderr, "cedar_va: begin surf=%u token=%lld ntokens=%d\n",
@@ -1804,6 +1882,10 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
      * here so the daemon creates a fresh decoder for this access unit. */
     if (s->sock < 0 && ipc_connect(s) < 0)
         RET(VA_STATUS_ERROR_OPERATION_FAILED);
+    if (sf->exported_early && sf->fd >= 0 && !sf->registered) {
+        if (register_surface(s, (VASurfaceID)dc->cur_surface, sf) == 0)
+            sf->registered = 1;
+    }
     CedarMsg m;
     memset(&m, 0, sizeof(m));
     m.magic = CEDAR_IPC_MAGIC; m.version = CEDAR_IPC_VERSION;
@@ -1813,7 +1895,11 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
     m.height = dc->height;
     m.surface = dc->cur_surface;
     m.token = dc->cur_token;
-    m.flags = CEDAR_FLAG_LEASE | (sf->exported_early ? CEDAR_FLAG_ANY_READY : 0);
+    if (sf->exported_early && sf->registered) {
+        m.flags = dc->has_reordering ? CEDAR_FLAG_DIRECT_TOK : CEDAR_FLAG_DIRECT_CUR;
+    } else {
+        m.flags = CEDAR_FLAG_LEASE | (sf->exported_early ? CEDAR_FLAG_ANY_READY : 0);
+    }
     m.payload_len = (uint32_t)dc->au_len;
     if (ipc_send(s, &m, dc->au, dc->au_len) < 0) {
         close(s->sock);
@@ -1828,9 +1914,18 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
         s->sock = -1;
         RET(VA_STATUS_ERROR_OPERATION_FAILED);
     }
-    if (dbg()) fprintf(stderr, "cedar_va: end token=%lld au=%zu status=%d fd=%d early=%d\n",
-                       (long long)dc->cur_token, dc->au_len, r.status, rfd, sf->exported_early);
-    if (r.status == 0 && rfd >= 0) {
+    if (dbg()) fprintf(stderr, "cedar_va: end token=%lld au=%zu status=%d fd=%d early=%d reg=%d rflags=0x%x\n",
+                       (long long)dc->cur_token, dc->au_len, r.status, rfd, sf->exported_early,
+                       sf->registered, r.reserved[3]);
+    if (r.status == 0 && (r.reserved[3] & CEDAR_REPLY_DIRECT)) {
+        if (rfd >= 0) close(rfd);
+        int64_t dtok = (int64_t)((uint64_t)r.reserved[0] | ((uint64_t)r.reserved[1] << 32));
+        int tidx = -1;
+        DSurface *tsf = find_surface_by_token(s, dtok, &tidx);
+        if (tsf) remove_token(tsf, tidx);
+        if (!dc->has_reordering) sf->ready = 1;
+        dc->pending = 0;
+    } else if (r.status == 0 && rfd >= 0) {
         if (sf->exported_early) {
             uint32_t more = r.reserved[2];
             if (!dc->has_reordering) {
@@ -2223,7 +2318,13 @@ static VAStatus d_put_image(VADriverContextP ctx, VASurfaceID surface_id, VAImag
     DBuffer *img = &s->buffers[image_id - 1];
     uint8_t *dst = mmap(NULL, sf->size, PROT_READ | PROT_WRITE, MAP_SHARED, sf->fd, 0);
     if (dst == MAP_FAILED) RET(VA_STATUS_ERROR_OPERATION_FAILED);
+    struct dma_buf_sync sync;
+    memset(&sync, 0, sizeof(sync));
+    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
+    ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
     memcpy(dst, img->data, img->size < sf->size ? img->size : sf->size);
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
+    ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
     munmap(dst, sf->size);
     RET(VA_STATUS_SUCCESS);
 }

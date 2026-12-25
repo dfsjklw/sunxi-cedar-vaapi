@@ -14,7 +14,7 @@ DRIVER    := $(BUILD_DIR)/cedar_drv_video.so
 
 CEDAR_INC ?= /usr/include
 
-.PHONY: all install install-chromium clean
+.PHONY: all install install-chromium test clean
 
 all: $(DAEMON) $(DRIVER)
 
@@ -49,6 +49,10 @@ install: all
 
 install-chromium:
 	install -m644 -D chromium/sunxi-cedar-vaapi $(DESTDIR)$(CHR_DIR)/sunxi-cedar-vaapi
+
+test: tests/test_ps.c shim/cedar_h264_ps.h shim/cedar_hevc_ps.h shim/cedar_hevc_ps.c | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Ishim -o $(BUILD_DIR)/test_ps tests/test_ps.c
+	./$(BUILD_DIR)/test_ps
 
 clean:
 	rm -rf $(BUILD_DIR)
