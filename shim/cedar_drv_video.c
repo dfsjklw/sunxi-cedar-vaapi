@@ -101,6 +101,9 @@ typedef struct {
     void *enc;
     VABufferID coded_buf;
     int force_idr;
+    int has_reordering;
+    int have_last_poc;
+    int last_poc;
 } DContext;
 
 typedef struct {
@@ -571,7 +574,10 @@ static void shim_reset_stream(DState *s)
     for (int i = 0; i < MAX_SURFACES; i++) {
         DSurface *sf = &s->surfaces[i];
         if (!sf->used) continue;
-        if (!sf->exported_early && sf->fd >= 0) { close(sf->fd); sf->fd = -1; }
+        if (!sf->exported_early && sf->fd >= 0) {
+            if (sf->map) { munmap(sf->map, sf->size); sf->map = NULL; }
+            close(sf->fd); sf->fd = -1;
+        }
         sf->ntokens = 0;
         sf->ready = 0;
         sf->leased_token = 0;
@@ -897,6 +903,7 @@ static void release_surface(DState *s, DSurface *sf)
     if (sf->leased_token) { release_token(s, sf->leased_token); sf->leased_token = 0; }
     for (int i = 0; i < sf->ntokens; i++) release_token(s, sf->tokens[i]);
     sf->ntokens = 0;
+    if (sf->map) { munmap(sf->map, sf->size); sf->map = NULL; }
     if (sf->fd >= 0) close(sf->fd);
     sf->fd = -1;
     sf->phy_ok = 0;
@@ -1342,6 +1349,17 @@ static VAStatus d_render_picture(VADriverContextP ctx, VAContextID id,
                     if (dc->au_len == 0) {
                         int nal_type = (nal[0] >> 1) & 0x3F;
                         int irap = (nal_type >= 16 && nal_type <= 21);
+                        int poc = dc->hevc_pp.CurrPic.pic_order_cnt;
+                        if (irap) {
+                            dc->have_last_poc = 1;
+                            dc->last_poc = poc;
+                        } else if (dc->have_last_poc) {
+                            if (poc < dc->last_poc && (dc->last_poc - poc) <= 64) dc->has_reordering = 1;
+                            else dc->last_poc = poc;
+                        } else {
+                            dc->have_last_poc = 1;
+                            dc->last_poc = poc;
+                        }
                         int pps_id = hevc_peek_pps_id(nal, nal_len);
                         if (pps_id < 0) pps_id = 0;
                         uint8_t hdr[8192];
@@ -1409,6 +1427,17 @@ static VAStatus d_render_picture(VADriverContextP ctx, VAContextID id,
                 }
                 if (nal_len > 0) {
                     int is_idr = ((nal[0] & 0x1F) == 5);
+                    int poc = dc->h264_pp.CurrPic.TopFieldOrderCnt;
+                    if (is_idr) {
+                        dc->have_last_poc = 1;
+                        dc->last_poc = poc;
+                    } else if (dc->have_last_poc) {
+                        if (poc < dc->last_poc && (dc->last_poc - poc) <= 64) dc->has_reordering = 1;
+                        else dc->last_poc = poc;
+                    } else {
+                        dc->have_last_poc = 1;
+                        dc->last_poc = poc;
+                    }
                     int pps_id = cedar_h264_peek_pps_id(nal, nal_len);
                     if (pps_id < 0) pps_id = 0;
                     int l0 = dc->h264_l0_minus1;
@@ -1471,20 +1500,34 @@ static void adopt_frame(DSurface *sf, DFrame *f)
 {
     if (sf->exported_early && sf->fd >= 0) {
         uint8_t *src = mmap(NULL, f->size, PROT_READ, MAP_SHARED, f->fd, 0);
-        uint8_t *dst = mmap(NULL, sf->size, PROT_READ | PROT_WRITE, MAP_SHARED, sf->fd, 0);
-        if (src != MAP_FAILED && dst != MAP_FAILED) {
+        if (!sf->map) {
+            uint8_t *m = mmap(NULL, sf->size, PROT_READ | PROT_WRITE, MAP_SHARED, sf->fd, 0);
+            sf->map = (m == MAP_FAILED) ? NULL : m;
+        }
+        uint8_t *dst = sf->map;
+        if (src != MAP_FAILED && dst) {
             struct dma_buf_sync sync;
             memset(&sync, 0, sizeof(sync));
             sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
             ioctl(f->fd, DMA_BUF_IOCTL_SYNC, &sync);
-            uint32_t cw = (uint32_t)sf->width;
-            if (cw > f->stride) cw = f->stride;
-            if (cw > sf->stride) cw = sf->stride;
-            for (int r = 0; r < sf->height; r++)
-                memcpy(dst + (size_t)r * sf->stride, src + (size_t)r * f->stride, cw);
-            for (int r = 0; r < sf->height / 2; r++)
-                memcpy(dst + sf->uv_offset + (size_t)r * sf->stride,
-                       src + f->uv_offset + (size_t)r * f->stride, cw);
+            size_t y_bytes = (size_t)sf->stride * (size_t)sf->height;
+            size_t uv_bytes = (size_t)sf->stride * (size_t)(sf->height / 2);
+            if (sf->stride == f->stride &&
+                y_bytes <= f->size && y_bytes <= sf->size &&
+                f->uv_offset + uv_bytes <= f->size &&
+                sf->uv_offset + uv_bytes <= sf->size) {
+                memcpy(dst, src, y_bytes);
+                memcpy(dst + sf->uv_offset, src + f->uv_offset, uv_bytes);
+            } else {
+                uint32_t cw = (uint32_t)sf->width;
+                if (cw > f->stride) cw = f->stride;
+                if (cw > sf->stride) cw = sf->stride;
+                for (int r = 0; r < sf->height; r++)
+                    memcpy(dst + (size_t)r * sf->stride, src + (size_t)r * f->stride, cw);
+                for (int r = 0; r < sf->height / 2; r++)
+                    memcpy(dst + sf->uv_offset + (size_t)r * sf->stride,
+                           src + f->uv_offset + (size_t)r * f->stride, cw);
+            }
             sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
             ioctl(f->fd, DMA_BUF_IOCTL_SYNC, &sync);
             memset(&sync, 0, sizeof(sync));
@@ -1494,7 +1537,6 @@ static void adopt_frame(DSurface *sf, DFrame *f)
             ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
         }
         if (src != MAP_FAILED) munmap(src, f->size);
-        if (dst != MAP_FAILED) munmap(dst, sf->size);
         close(f->fd);
         sf->ready = 1;
         f->fd = -1;
@@ -1791,22 +1833,71 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
     if (r.status == 0 && rfd >= 0) {
         if (sf->exported_early) {
             uint32_t more = r.reserved[2];
-            materialize_reply(s, &r, rfd);
-            while (more-- > 0) {
-                CedarMsg sm;
-                memset(&sm, 0, sizeof(sm));
-                sm.magic = CEDAR_IPC_MAGIC;
-                sm.version = CEDAR_IPC_VERSION;
-                sm.op = CEDAR_OP_SYNC;
-                sm.flags = CEDAR_FLAG_ANY_READY | CEDAR_FLAG_LEASE | CEDAR_FLAG_NONBLOCK;
-                if (ipc_send(s, &sm, NULL, 0) < 0) break;
-                CedarReply dr; int dfd = -1;
-                if (ipc_recv_to(s, &dr, &dfd, 1000) < 0) break;
-                if (dr.status == 0 && dfd >= 0) {
-                    materialize_reply(s, &dr, dfd);
-                } else {
-                    if (dfd >= 0) close(dfd);
-                    break;
+            if (!dc->has_reordering) {
+                /* Low-latency IPPP stream: Chromium displays sf immediately
+                 * after vaEndPicture(sf) returns.  Deliver the freshest ready
+                 * frame directly into sf instead of an older already-shown
+                 * surface, avoiding a full surface-pool wraparound (~1 s). */
+                CedarReply best_r = r;
+                int best_fd = rfd;
+                while (more-- > 0) {
+                    CedarMsg sm;
+                    memset(&sm, 0, sizeof(sm));
+                    sm.magic = CEDAR_IPC_MAGIC;
+                    sm.version = CEDAR_IPC_VERSION;
+                    sm.op = CEDAR_OP_SYNC;
+                    sm.flags = CEDAR_FLAG_ANY_READY | CEDAR_FLAG_LEASE | CEDAR_FLAG_NONBLOCK;
+                    if (ipc_send(s, &sm, NULL, 0) < 0) break;
+                    CedarReply dr; int dfd = -1;
+                    if (ipc_recv_to(s, &dr, &dfd, 1000) < 0) break;
+                    if (dr.status == 0 && dfd >= 0) {
+                        int64_t old_tok = (int64_t)((uint64_t)best_r.reserved[0] |
+                                                    ((uint64_t)best_r.reserved[1] << 32));
+                        int oidx = -1;
+                        DSurface *osf = find_surface_by_token(s, old_tok, &oidx);
+                        if (osf) remove_token(osf, oidx);
+                        release_token(s, old_tok);
+                        close(best_fd);
+                        best_r = dr;
+                        best_fd = dfd;
+                    } else {
+                        if (dfd >= 0) close(dfd);
+                        break;
+                    }
+                }
+                int64_t best_tok = (int64_t)((uint64_t)best_r.reserved[0] |
+                                             ((uint64_t)best_r.reserved[1] << 32));
+                DFrame tmp;
+                memset(&tmp, 0, sizeof(tmp));
+                tmp.used = 1;
+                tmp.token = best_tok;
+                tmp.fd = best_fd;
+                tmp.size = best_r.size;
+                tmp.stride = best_r.stride;
+                tmp.uv_offset = best_r.uv_offset;
+                adopt_frame(sf, &tmp);
+                int tidx = -1;
+                DSurface *tsf = find_surface_by_token(s, best_tok, &tidx);
+                if (tsf) remove_token(tsf, tidx);
+                release_token(s, best_tok);
+            } else {
+                materialize_reply(s, &r, rfd);
+                while (more-- > 0) {
+                    CedarMsg sm;
+                    memset(&sm, 0, sizeof(sm));
+                    sm.magic = CEDAR_IPC_MAGIC;
+                    sm.version = CEDAR_IPC_VERSION;
+                    sm.op = CEDAR_OP_SYNC;
+                    sm.flags = CEDAR_FLAG_ANY_READY | CEDAR_FLAG_LEASE | CEDAR_FLAG_NONBLOCK;
+                    if (ipc_send(s, &sm, NULL, 0) < 0) break;
+                    CedarReply dr; int dfd = -1;
+                    if (ipc_recv_to(s, &dr, &dfd, 1000) < 0) break;
+                    if (dr.status == 0 && dfd >= 0) {
+                        materialize_reply(s, &dr, dfd);
+                    } else {
+                        if (dfd >= 0) close(dfd);
+                        break;
+                    }
                 }
             }
         } else {

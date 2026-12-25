@@ -145,7 +145,25 @@ static inline int cedar_h264_write_sps(uint8_t *buf, size_t buf_size,
 
     cedar_bs_write(&bs, pp->seq_fields.bits.direct_8x8_inference_flag, 1);
     cedar_bs_write(&bs, 0, 1); /* frame_cropping_flag */
-    cedar_bs_write(&bs, 0, 1); /* vui_parameters_present_flag */
+    /* ITU-T H.264 Annex E.1.1 VUI parameters: declare max_num_reorder_frames=0
+     * so bitstream decoders emit frames eagerly instead of buffering. */
+    cedar_bs_write(&bs, 1, 1); /* vui_parameters_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* aspect_ratio_info_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* overscan_info_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* video_signal_type_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* chroma_loc_info_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* timing_info_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* nal_hrd_parameters_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* vcl_hrd_parameters_present_flag */
+    cedar_bs_write(&bs, 0, 1); /* pic_struct_present_flag */
+    cedar_bs_write(&bs, 1, 1); /* bitstream_restriction_flag */
+    cedar_bs_write(&bs, 1, 1); /* motion_vectors_over_pic_boundaries_flag */
+    cedar_bs_write_ue(&bs, 0); /* max_bytes_per_pic_denom */
+    cedar_bs_write_ue(&bs, 0); /* max_bits_per_mb_denom */
+    cedar_bs_write_ue(&bs, 16); /* log2_max_mv_length_horizontal */
+    cedar_bs_write_ue(&bs, 16); /* log2_max_mv_length_vertical */
+    cedar_bs_write_ue(&bs, 0); /* max_num_reorder_frames */
+    cedar_bs_write_ue(&bs, pp->num_ref_frames > 0 ? (uint32_t)pp->num_ref_frames : 1u); /* max_dec_frame_buffering */
 
     cedar_bs_rbsp_trailing(&bs);
     size_t raw_sz = cedar_bs_bytes(&bs);

@@ -888,9 +888,8 @@ static int session_init(Session *s, int codec, int width, int height)
     si.nWidth = width;
     si.nHeight = height;
     si.nFrameRate = 60;
-    /* Annex-B byte stream, not one "frame package" per submit: an access unit
-     * can be handed over in several stream-buffer chunks (ring wrap or a
-     * buffer smaller than the AU), and only byte-stream mode tolerates that. */
+    /* Annex-B byte stream, not one "frame package" per submit: CedarX's H.264
+     * decoder stalls after 1 frame in frame-package mode on A527. */
     si.bIsFramePackage = 0;
 
     vc.eOutputPixelFormat = PIXEL_FORMAT_NV12;

@@ -1,3 +1,15 @@
+sunxi-cedar-vaapi (0.1.2) trixie; urgency=medium
+
+  * Fix >1s Chromium surface-pool wraparound latency for low-latency IPPP
+    H.264/HEVC streams via exported_early direct delivery with monotonic POC
+    reordering detection (with non-IDR wraparound guard).
+  * Add ITU-T H.264 Annex E VUI parameters (max_num_reorder_frames=0) to
+    synthesized H.264 SPS headers.
+  * Cache sf->map and use bounds-checked full-plane contiguous memcpy in
+    adopt_frame().
+
+ -- dfsjklw <2606945861@qq.com>  Fri, 25 Dec 2026 12:55:00 +0800
+
 sunxi-cedar-vaapi (0.1.1) trixie; urgency=medium
 
   * Add standard debian/ packaging directory with explicit libcedarc-dev
