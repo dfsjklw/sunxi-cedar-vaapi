@@ -22,6 +22,9 @@
 /* CedarReply.reserved[3] bits */
 #define CEDAR_REPLY_DIRECT    (1u << 0) /* Frame written directly into registered client surface (no fd) */
 
+/* CedarMsg.flags bits for CEDAR_OP_ENC_FRAME */
+#define CEDAR_ENC_FLAG_FORCE_IDR (1 << 0)
+
 enum cedar_op {
     CEDAR_OP_HELLO = 1,
     CEDAR_OP_DECODE = 2,
@@ -36,7 +39,19 @@ enum cedar_op {
      * can copy decoded frames directly into it, avoiding a second copy. */
     CEDAR_OP_REG_SURFACE = 7,
     CEDAR_OP_UNREG_SURFACE = 8,
+    /* Daemon-hosted hardware encode (isolates libvencoder.so inside cedar-vad). */
+    CEDAR_OP_ENC_PROBE = 9,
+    CEDAR_OP_ENC_CREATE = 10,
+    CEDAR_OP_ENC_SEQ = 11,
+    CEDAR_OP_ENC_FRAME = 12,
+    CEDAR_OP_ENC_DESTROY = 13,
 };
+
+typedef struct {
+    int32_t bitrate;
+    int32_t fps;
+    int32_t gop;
+} CedarEncSeq;
 
 typedef struct {
     uint32_t size;

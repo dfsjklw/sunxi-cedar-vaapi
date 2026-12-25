@@ -39,6 +39,8 @@
 #include <unistd.h>
 
 #include "vdecoder.h"
+#include "vencoder.h"
+#include "sc_interface.h"
 #include "vbasetype.h"
 
 #include "../common/cedar_ipc.h"
@@ -103,7 +105,28 @@ typedef struct {
     uint32_t size;
     uint32_t stride;
     uint32_t uv_offset;
+    unsigned long phy;
+    int phy_ok;
 } RegSurf;
+
+typedef struct {
+    VideoEncoder *enc;
+    struct ScMemOpsS *mo;
+    int w, h;
+    int stride;
+    int fps, bitrate, gop;
+    int pending_bitrate;
+    int pending_fps;
+    int inited;
+    int codec;
+    int sps_sent;
+    int frames;
+    VencInputBuffer in;
+    void *stage;
+    uint32_t stage_size;
+    uint8_t *bs_buf;
+    size_t bs_cap;
+} EncSession;
 
 typedef struct {
     int64_t token;
@@ -179,6 +202,7 @@ typedef struct {
     RegSurf reg[MAX_REG_SURFS];
     TokSurf tok_surf[MAX_REG_SURFS];
     int tok_surf_pos;
+    EncSession enc;
     FrameOut out[MAX_OUT];
 } Session;
 
@@ -258,6 +282,293 @@ static int cedar_load(void)
     void *mlib = dlopen("libMemAdapter.so", RTLD_NOW);
     if (mlib) *(void **)(&cx.memops) = dlsym(mlib, "MemAdapterGetOpsS");
     return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Daemon-hosted hardware encoder (libvencoder.so)
+ * ---------------------------------------------------------------------- */
+typedef struct {
+    int loaded;
+    VideoEncoder *(*create)(int);
+    void (*destroy)(VideoEncoder *);
+    int (*init)(VideoEncoder *, VencBaseConfig *);
+    int (*uninit)(VideoEncoder *);
+    int (*add_in)(VideoEncoder *, VencInputBuffer *);
+    int (*encode)(VideoEncoder *);
+    int (*used_in)(VideoEncoder *, VencInputBuffer *);
+    int (*get_bs)(VideoEncoder *, VencOutputBuffer *);
+    int (*free_bs)(VideoEncoder *, VencOutputBuffer *);
+    int (*set)(VideoEncoder *, int, void *);
+    int (*get)(VideoEncoder *, int, void *);
+} VencApi;
+
+static VencApi g_venc;
+static int g_h265_enc_ok = -1;
+
+static void ve_op_begin(int tag);
+static void ve_op_end(void);
+static int cedar_lock_ms(int ms);
+
+static int venc_load(void)
+{
+    if (g_venc.loaded) return 0;
+    void *lib = dlopen("libvencoder.so", RTLD_NOW);
+    if (!lib) {
+        fprintf(stderr, "cedar-vad: venc dlopen failed: %s\n", dlerror());
+        return -1;
+    }
+#define VSYM(f, n) *(void **)(&g_venc.f) = must_sym(lib, n); if (!g_venc.f) return -1
+    VSYM(create, "VideoEncCreate");
+    VSYM(destroy, "VideoEncDestroy");
+    VSYM(init, "VideoEncInit");
+    VSYM(uninit, "VideoEncUnInit");
+    VSYM(add_in, "AddOneInputBuffer");
+    VSYM(encode, "VideoEncodeOneFrame");
+    VSYM(used_in, "AlreadyUsedInputBuffer");
+    VSYM(get_bs, "GetOneBitstreamFrame");
+    VSYM(free_bs, "FreeOneBitStreamFrame");
+    VSYM(set, "VideoEncSetParameter");
+    VSYM(get, "VideoEncGetParameter");
+#undef VSYM
+    g_venc.loaded = 1;
+    return 0;
+}
+
+static int enc_probe_codec(int codec)
+{
+    int vcodec = (codec == CEDAR_CODEC_HEVC) ? VENC_CODEC_H265 : VENC_CODEC_H264;
+    if (vcodec != VENC_CODEC_H265) return 1;
+    if (g_h265_enc_ok >= 0) return g_h265_enc_ok;
+    if (venc_load() != 0 || !cx.memops) { g_h265_enc_ok = 0; return 0; }
+    if (cedar_lock_ms(2000) != 0) return 0;
+    struct ScMemOpsS *mo = cx.memops();
+    if (mo && mo->open) mo->open();
+    VideoEncoder *t = g_venc.create(VENC_CODEC_H265);
+    g_h265_enc_ok = (t != NULL);
+    if (t) g_venc.destroy(t);
+    if (mo && mo->close) mo->close();
+    pthread_mutex_unlock(&cedar_lock);
+    return g_h265_enc_ok;
+}
+
+static void enc_session_destroy_locked(Session *s)
+{
+    EncSession *e = &s->enc;
+    if (e->enc) {
+        if (e->inited) { ve_op_begin(11); g_venc.uninit(e->enc); ve_op_end(); }
+        ve_op_begin(12);
+        g_venc.destroy(e->enc);
+        ve_op_end();
+        if (e->frames > 0)
+            fprintf(stderr, "cedar-vad: enc session %dx%d done: frames=%d\n", e->w, e->h, e->frames);
+    }
+    if (e->stage && e->mo && e->mo->pfree) e->mo->pfree(e->stage, NULL, NULL);
+    if (e->mo && e->mo->close) e->mo->close();
+    free(e->bs_buf);
+    memset(e, 0, sizeof(*e));
+}
+
+static int enc_session_create(Session *s, int codec, int w, int h)
+{
+    if (venc_load() != 0 || !cx.memops) return -1;
+    if (cedar_lock_ms(2000) != 0) return -1;
+    enc_session_destroy_locked(s);
+    EncSession *e = &s->enc;
+    e->w = w;
+    e->h = h;
+    e->codec = (codec == CEDAR_CODEC_HEVC) ? VENC_CODEC_H265 : VENC_CODEC_H264;
+    e->fps = 30;
+    e->bitrate = 4000000;
+    e->gop = 30;
+    e->mo = cx.memops();
+    if (!e->mo) { pthread_mutex_unlock(&cedar_lock); return -1; }
+    if (e->mo->open) e->mo->open();
+    ve_op_begin(10);
+    e->enc = g_venc.create(e->codec);
+    ve_op_end();
+    if (!e->enc) {
+        if (e->mo->close) e->mo->close();
+        memset(e, 0, sizeof(*e));
+        pthread_mutex_unlock(&cedar_lock);
+        return -1;
+    }
+    pthread_mutex_unlock(&cedar_lock);
+    return 0;
+}
+
+static void enc_session_seq(Session *s, int bitrate, int fps, int gop)
+{
+    EncSession *e = &s->enc;
+    if (bitrate > 0) {
+        if (e->inited && bitrate != e->bitrate) e->pending_bitrate = bitrate;
+        e->bitrate = bitrate;
+    }
+    if (fps > 0) {
+        if (e->inited && fps != e->fps) e->pending_fps = fps;
+        e->fps = fps;
+    }
+    if (gop > 0) e->gop = gop;
+}
+
+static int enc_ensure_init_locked(EncSession *e)
+{
+    if (e->inited) return 0;
+    int zero = 0;
+    if (e->codec == VENC_CODEC_H265) {
+        VencH265Param hp;
+        memset(&hp, 0, sizeof(hp));
+        hp.idr_period = e->gop;
+        hp.sProfileLevel.nProfile = VENC_H265ProfileMain;
+        hp.sProfileLevel.nLevel = VENC_H265Level41;
+        hp.sQPRange.nMinqp = 20;
+        hp.sQPRange.nMaxqp = 50;
+        hp.nFramerate = e->fps;
+        hp.nSrcFramerate = e->fps;
+        hp.nBitrate = e->bitrate;
+        hp.nIntraPeriod = e->gop;
+        hp.nGopSize = e->gop;
+        hp.sRcParam.eRcMode = AW_CBR;
+        hp.sGopParam.bUseGopCtrlEn = 1;
+        hp.sGopParam.eGopMode = AW_NORMALP;
+        g_venc.set(e->enc, VENC_IndexParamH265Param, &hp);
+    } else {
+        VencH264Param hp;
+        memset(&hp, 0, sizeof(hp));
+        hp.sProfileLevel.nProfile = VENC_H264ProfileHigh;
+        hp.sProfileLevel.nLevel = VENC_H264Level41;
+        hp.bEntropyCodingCABAC = 1;
+        hp.sQPRange.nMinqp = 20;
+        hp.sQPRange.nMaxqp = 50;
+        hp.nFramerate = e->fps;
+        hp.nSrcFramerate = e->fps;
+        hp.nBitrate = e->bitrate;
+        hp.nMaxKeyInterval = e->gop;
+        hp.nCodingMode = VENC_FRAME_CODING;
+        hp.sGopParam.bUseGopCtrlEn = 1;
+        hp.sGopParam.eGopMode = AW_NORMALP;
+        hp.sRcParam.eRcMode = AW_CBR;
+        g_venc.set(e->enc, VENC_IndexParamH264Param, &hp);
+    }
+    g_venc.set(e->enc, VENC_IndexParamIfilter, &zero);
+    g_venc.set(e->enc, VENC_IndexParamRotation, &zero);
+    g_venc.set(e->enc, VENC_IndexParamFastEnc, &zero);
+    g_venc.set(e->enc, VENC_IndexParamSetPSkip, &zero);
+
+    VencBaseConfig base;
+    memset(&base, 0, sizeof(base));
+    base.memops = e->mo;
+    base.nInputWidth = e->w;
+    base.nInputHeight = e->h;
+    base.nStride = e->stride ? e->stride : e->w;
+    base.nDstWidth = e->w;
+    base.nDstHeight = e->h;
+    base.eInputFormat = VENC_PIXEL_YUV420SP;
+    base.bEncH264Nalu = 0;
+    ve_op_begin(13);
+    int rc = g_venc.init(e->enc, &base);
+    ve_op_end();
+    if (rc != 0) return -1;
+    e->inited = 1;
+    return 0;
+}
+
+static unsigned char *enc_reg_phys(RegSurf *sf, EncSession *e)
+{
+    if (sf->phy_ok && sf->phy) return (unsigned char *)sf->phy;
+    unsigned long phy = 0;
+    if (e->mo->get_phy_by_fd && sf->fd >= 0 &&
+        e->mo->get_phy_by_fd(sf->fd, &phy) == 0 && phy) {
+        sf->phy = phy;
+        sf->phy_ok = 1;
+        return (unsigned char *)phy;
+    }
+    size_t need = sf->size ? sf->size : (size_t)sf->stride * (size_t)sf->height * 3 / 2;
+    if (!e->stage || e->stage_size < need) {
+        if (e->stage && e->mo->pfree) e->mo->pfree(e->stage, NULL, NULL);
+        e->stage = e->mo->palloc ? e->mo->palloc((int)need, NULL, NULL) : NULL;
+        e->stage_size = e->stage ? (uint32_t)need : 0;
+        if (!e->stage) return NULL;
+    }
+    if (!sf->map) return NULL;
+    memcpy(e->stage, sf->map, need);
+    return (unsigned char *)e->mo->ve_get_phyaddr(e->stage);
+}
+
+static int enc_session_frame_locked(Session *s, RegSurf *sf, int force_idr, uint32_t *out_len)
+{
+    EncSession *e = &s->enc;
+    if (!e->enc || !sf || sf->fd < 0) return -1;
+    if (sf->stride) e->stride = (int)sf->stride;
+    if (enc_ensure_init_locked(e) != 0) return -1;
+    if (e->pending_bitrate > 0) {
+        int br = e->pending_bitrate;
+        e->pending_bitrate = 0;
+        g_venc.set(e->enc, VENC_IndexParamBitrate, &br);
+    }
+    if (e->pending_fps > 0) {
+        int fr = e->pending_fps;
+        e->pending_fps = 0;
+        g_venc.set(e->enc, VENC_IndexParamFramerate, &fr);
+    }
+    unsigned char *phy = enc_reg_phys(sf, e);
+    if (!phy) return -1;
+    size_t c_off = sf->uv_offset ? sf->uv_offset : (size_t)sf->stride * (size_t)sf->height;
+    memset(&e->in, 0, sizeof(e->in));
+    e->in.pAddrPhyY = phy;
+    e->in.pAddrPhyC = phy + c_off;
+    e->in.nWidth = sf->width;
+    e->in.nHeight = sf->height;
+    e->in.nPts = e->frames;
+    e->in.nFlag = 0;
+    if (force_idr) {
+        int one = 1;
+        g_venc.set(e->enc, VENC_IndexParamForceKeyFrame, &one);
+    }
+    if (g_venc.add_in(e->enc, &e->in) != 0) return -1;
+    ve_op_begin(14);
+    int er = g_venc.encode(e->enc);
+    ve_op_end();
+    if (er != VENC_RESULT_OK) return -1;
+    if (g_venc.used_in) g_venc.used_in(e->enc, &e->in);
+
+    VencOutputBuffer ob;
+    memset(&ob, 0, sizeof(ob));
+    if (g_venc.get_bs(e->enc, &ob) != 0) return -1;
+
+    VencHeaderData hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    int want_hdr = (!e->sps_sent || ob.nFlag == VENC_BUFFERFLAG_KEYFRAME);
+    if (want_hdr) {
+        int hidx = (e->codec == VENC_CODEC_H265) ? VENC_IndexParamH265Header
+                                                 : VENC_IndexParamH264SPSPPS;
+        if (g_venc.get(e->enc, hidx, &hdr) != 0) {
+            hdr.pBuffer = NULL;
+            hdr.nLength = 0;
+        }
+    }
+    size_t need = (size_t)(hdr.nLength + ob.nSize0 + (ob.pData1 ? ob.nSize1 : 0));
+    if (need > e->bs_cap) {
+        size_t ncap = need < 65536 ? 65536 : need * 2;
+        uint8_t *nb = realloc(e->bs_buf, ncap);
+        if (!nb) {
+            if (g_venc.free_bs) g_venc.free_bs(e->enc, &ob);
+            return -1;
+        }
+        e->bs_buf = nb;
+        e->bs_cap = ncap;
+    }
+    uint32_t n = 0;
+    if (want_hdr && hdr.pBuffer && hdr.nLength) {
+        memcpy(e->bs_buf, hdr.pBuffer, hdr.nLength);
+        n += hdr.nLength;
+        e->sps_sent = 1;
+    }
+    if (ob.nSize0) { memcpy(e->bs_buf + n, ob.pData0, ob.nSize0); n += ob.nSize0; }
+    if (ob.nSize1 && ob.pData1) { memcpy(e->bs_buf + n, ob.pData1, ob.nSize1); n += ob.nSize1; }
+    if (g_venc.free_bs) g_venc.free_bs(e->enc, &ob);
+    e->frames++;
+    *out_len = n;
+    return n > 0 ? 0 : -1;
 }
 
 static int g_heap_fd = -1;
@@ -390,6 +701,8 @@ static int reg_add(Session *s, int32_t surface_id, int fd, int width, int height
     s->reg[slot].size = size;
     s->reg[slot].stride = stride;
     s->reg[slot].uv_offset = uv_offset;
+    s->reg[slot].phy = 0;
+    s->reg[slot].phy_ok = 0;
     return 0;
 }
 
@@ -1705,8 +2018,63 @@ static void *client_thread(void *arg)
         } else if (m.op == CEDAR_OP_UNREG_SURFACE) {
             reg_remove(&s, m.surface);
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
+        } else if (m.op == CEDAR_OP_ENC_PROBE) {
+            int ok = enc_probe_codec(m.codec);
+            send_reply(fd, ok ? CEDAR_REPLY_OK : CEDAR_REPLY_ERROR, NULL, 0, 0);
+        } else if (m.op == CEDAR_OP_ENC_CREATE) {
+            int rc = enc_session_create(&s, m.codec, m.width, m.height);
+            send_reply(fd, rc == 0 ? CEDAR_REPLY_OK : CEDAR_REPLY_ERROR, NULL, 0, 0);
+        } else if (m.op == CEDAR_OP_ENC_SEQ) {
+            if (m.payload_len >= sizeof(CedarEncSeq)) {
+                CedarEncSeq es;
+                memcpy(&es, payload, sizeof(es));
+                enc_session_seq(&s, es.bitrate, es.fps, es.gop);
+            }
+            send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
+        } else if (m.op == CEDAR_OP_ENC_FRAME) {
+            RegSurf *sf = find_reg_surf(&s, m.surface);
+            uint32_t bs_len = 0;
+            int rc = -1;
+            if (sf && cedar_lock_ms(2000) == 0) {
+                int vpu_locked = vpu_lock_acquire();
+                rc = enc_session_frame_locked(&s, sf,
+                                              (m.flags & CEDAR_ENC_FLAG_FORCE_IDR) != 0,
+                                              &bs_len);
+                vpu_lock_release(vpu_locked);
+                pthread_mutex_unlock(&cedar_lock);
+            }
+            if (rc == 0 && bs_len > 0 && s.enc.bs_buf) {
+                CedarReply er;
+                memset(&er, 0, sizeof(er));
+                er.magic = CEDAR_IPC_MAGIC;
+                er.version = CEDAR_IPC_VERSION;
+                er.op = CEDAR_OP_ENC_FRAME;
+                er.status = CEDAR_REPLY_OK;
+                er.size = bs_len;
+                struct iovec eiov[2] = {
+                    { .iov_base = &er, .iov_len = sizeof(er) },
+                    { .iov_base = s.enc.bs_buf, .iov_len = bs_len },
+                };
+                struct msghdr emsg;
+                memset(&emsg, 0, sizeof(emsg));
+                emsg.msg_iov = eiov;
+                emsg.msg_iovlen = 2;
+                while (sendmsg(fd, &emsg, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+            } else {
+                send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
+            }
+        } else if (m.op == CEDAR_OP_ENC_DESTROY) {
+            if (cedar_lock_ms(2000) == 0) {
+                enc_session_destroy_locked(&s);
+                pthread_mutex_unlock(&cedar_lock);
+            }
+            send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
         } else if (m.op == CEDAR_OP_DESTROY) {
             session_clear(&s);
+            if (cedar_lock_ms(2000) == 0) {
+                enc_session_destroy_locked(&s);
+                pthread_mutex_unlock(&cedar_lock);
+            }
             reg_clear(&s);
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
         } else {
@@ -1714,6 +2082,10 @@ static void *client_thread(void *arg)
         }
     }
     session_clear(&s);
+    if (cedar_lock_ms(2000) == 0) {
+        enc_session_destroy_locked(&s);
+        pthread_mutex_unlock(&cedar_lock);
+    }
     reg_clear(&s);
     free(rx);
     close(fd);

@@ -108,6 +108,7 @@ typedef struct {
 
 typedef struct {
     int used;
+    VASurfaceID id;
     int width;
     int height;
     int format;
@@ -124,6 +125,7 @@ typedef struct {
     int ready;
     int exported_early;    /* dma-buf allocated by ExportSurfaceHandle before decode */
     int registered;        /* dma-buf fd pre-registered with cedar-vad for direct copy */
+    int enc_reg_sock;      /* encoder IPC socket where sf->fd was registered */
     int64_t leased_token;  /* zero-copy frame still owned by the daemon */
     VABufferID enc_buf;    /* coded buffer of the last asynchronous encode */
 } DSurface;
@@ -269,12 +271,8 @@ static void *enc_worker(void *arg)
         g_encq.count--;
         pthread_mutex_unlock(&g_encq.lock);
 
-        /* Frame-level arbitration with cedar-vad (decoder daemon): the A527 has
-         * one VE core, so encode and decode take turns per frame instead of
-         * both submitting jobs and collapsing each other's throughput. */
-        int vpu_locked = vpu_lock_acquire();
+        /* cedar-vad arbitrates encode and decode internally under cedar_lock. */
         int rc = enc_frame(job.enc, job.sf, job.coded, job.force_idr);
-        vpu_lock_release(vpu_locked);
 
         pthread_mutex_lock(&g_encq.lock);
         job.coded->status = rc;
@@ -431,11 +429,9 @@ static void *enc_retire_watchdog(void *arg)
 
 static void enc_destroy_now(CedarEnc *e)
 {
-    int vpu_locked = vpu_lock_acquire();
     g_retire.deadline_ms = (uint64_t)(enc_ms() + ENC_RETIRE_TIMEOUT_MS);
     enc_destroy(e);
     g_retire.deadline_ms = 0;
-    vpu_lock_release(vpu_locked);
 }
 
 static void *enc_retire_thread(void *arg)
@@ -870,10 +866,12 @@ static VAStatus d_create_surfaces(VADriverContextP ctx, int width, int height,
         DSurface *sf = &s->surfaces[slot];
         memset(sf, 0, sizeof(*sf));
         sf->used = 1;
+        sf->id = (VASurfaceID)(slot + 1);
         sf->width = width;
         sf->height = height;
         sf->format = format;
         sf->fd = -1;
+        sf->enc_reg_sock = -1;
         sf->stride = (uint32_t)((width + 15) & ~15);
         uint32_t ah = (uint32_t)((height + 15) & ~15);
         sf->uv_offset = sf->stride * ah;
