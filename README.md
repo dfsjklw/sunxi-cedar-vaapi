@@ -36,6 +36,8 @@ Single VE core arbitration: frame-level flock (/run/cedar-vad/vpu.lock)
 | Sunshine (VA-API encode) | H.264 1080p EncSlice | **Verified** (zero-copy physical input) |
 | Moonlight-qt (VA-API decode) | H.264 / HEVC VLD | **Verified** |
 
+See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW comparisons.
+
 ## Hardware & ABI Notes
 
 - **Required vendor package**: `libcedarc-dev` (tested with `1.0.5`, compiled with `-DTINA_LINUX_SUPPORT=1`).
@@ -59,6 +61,14 @@ sudo systemctl restart cedar-vad
 
 # 4. (Optional) Enable GPU rendering + VA-API H.264/HEVC in stock Debian Chromium
 sudo make install-chromium
+```
+
+## Build a Debian Package (`.deb`)
+
+```sh
+sudo apt-get install -y debhelper libva-dev libcedarc-dev
+dpkg-buildpackage -us -uc -b
+sudo apt-get install ../sunxi-cedar-vaapi_*.deb
 ```
 
 ## Verify

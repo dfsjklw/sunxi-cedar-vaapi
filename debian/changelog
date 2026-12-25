@@ -1,0 +1,17 @@
+sunxi-cedar-vaapi (0.1.1) trixie; urgency=medium
+
+  * Add standard debian/ packaging directory with explicit libcedarc-dev
+    1.0.x ABI dependency constraints (>= 1.0, << 2.0).
+  * Add real-device verification and benchmark summary (BENCHMARKS.md).
+
+ -- dfsjklw <2606945861@qq.com>  Fri, 25 Dec 2026 12:25:00 +0800
+
+sunxi-cedar-vaapi (0.1.0) trixie; urgency=medium
+
+  * Initial release: VA-API 1.22 layer for Allwinner A523/A527/T527 CedarX.
+  * H.264 SPS/PPS and HEVC VPS/SPS/PPS + slice RPS reconstruction.
+  * Isolated cedar-vad daemon with pre-mapped dma-heap buffer pool.
+  * In-process H.264 hardware encode with flock VE arbitration.
+  * Verified with stock Debian Chromium 156 (H.264/HEVC) and FFmpeg 7.1.6.
+
+ -- dfsjklw <2606945861@qq.com>  Fri, 25 Dec 2026 12:00:00 +0800

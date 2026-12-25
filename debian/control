@@ -1,0 +1,33 @@
+Source: sunxi-cedar-vaapi
+Section: video
+Priority: optional
+Maintainer: dfsjklw <2606945861@qq.com>
+Build-Depends: debhelper-compat (= 13),
+               libva-dev (>= 2.20),
+               libcedarc-dev (>= 1.0),
+               libcedarc-dev (<< 2.0)
+Standards-Version: 4.7.0
+Homepage: https://github.com/dfsjklw/sunxi-cedar-vaapi
+Rules-Requires-Root: no
+
+Package: sunxi-cedar-vaapi
+Architecture: arm64
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         libcedarc-dev (>= 1.0),
+         libcedarc-dev (<< 2.0),
+         libva2,
+         libva-drm2
+Suggests: chromium, vainfo
+Description: VA-API 1.22 compatibility layer for Allwinner A523/A527/T527 CedarX
+ Bridges standard VA-API 1.22 clients (unmodified Chromium, FFmpeg, Moonlight,
+ Sunshine) to Allwinner's proprietary CedarX libraries (libvdecoder.so and
+ libvencoder.so) via dlopen. No vendor binaries are bundled.
+ .
+ Includes an isolated resident decoder daemon (cedar-vad) with a 3s VE watchdog,
+ per-session pre-mapped dma-heap buffer pool, cross-process frame-level flock
+ arbitration for the single VE core, H.264 SPS/PPS and HEVC VPS/SPS/PPS + slice
+ RPS reconstruction, and zero-copy H.264 hardware encode.
+ .
+ ABI note: built with -DTINA_LINUX_SUPPORT=1 against the libcedarc-dev 1.0.x
+ ABI (tested with 1.0.5 on Radxa Cubie A5E / Debian 13 Trixie, BSP 6.6).

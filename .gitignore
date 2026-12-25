@@ -2,3 +2,9 @@ build/
 *.o
 *.so
 cedar-vad
+debian/.debhelper/
+debian/sunxi-cedar-vaapi/
+debian/files
+debian/*.log
+debian/*.substvars
+debian/debhelper-build-stamp

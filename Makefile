@@ -36,6 +36,7 @@ install: all
 	install -m755 -D $(DRIVER) $(DESTDIR)$(DRI_DIR)/cedar_drv_video.so
 	ln -sf cedar_drv_video.so $(DESTDIR)$(DRI_DIR)/panfrost_drv_video.so
 	install -m644 -D systemd/cedar-vad.service $(DESTDIR)$(SYS_DIR)/cedar-vad.service
+	sed -i 's|^ExecStart=.*|ExecStart=$(PREFIX)/bin/cedar-vad /run/cedar-vad/control.sock|' $(DESTDIR)$(SYS_DIR)/cedar-vad.service
 	install -m644 -D systemd/10-reset-on-teardown.conf $(DESTDIR)$(SYS_DIR)/cedar-vad.service.d/10-reset-on-teardown.conf
 	install -m644 -D udev/60-cedar.rules $(DESTDIR)$(UDEV_DIR)/60-cedar.rules
 	install -m644 -D udev/61-dmaheap.rules $(DESTDIR)$(UDEV_DIR)/61-dmaheap.rules
