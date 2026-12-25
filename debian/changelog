@@ -1,3 +1,12 @@
+sunxi-cedar-vaapi (0.1.5) trixie; urgency=medium
+
+  * Release IOMMU mappings via memops->free_phy_by_fd() on surface unregister
+    and encoder teardown to prevent IOMMU exhaustion across surface churn.
+  * Remove the redundant _exit(1) enc_retire_watchdog thread from
+    cedar_drv_video.so now that encoding runs inside cedar-vad.
+
+ -- dfsjklw <2606945861@qq.com>  Fri, 25 Dec 2026 13:22:00 +0800
+
 sunxi-cedar-vaapi (0.1.4) trixie; urgency=medium
 
   * Move hardware encoder (libvencoder.so) into the resident cedar-vad daemon

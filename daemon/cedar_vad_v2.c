@@ -308,6 +308,7 @@ static int g_h265_enc_ok = -1;
 static void ve_op_begin(int tag);
 static void ve_op_end(void);
 static int cedar_lock_ms(int ms);
+static void reg_free_phy(Session *s, RegSurf *sf);
 
 static int venc_load(void)
 {
@@ -363,6 +364,9 @@ static void enc_session_destroy_locked(Session *s)
             fprintf(stderr, "cedar-vad: enc session %dx%d done: frames=%d\n", e->w, e->h, e->frames);
     }
     if (e->stage && e->mo && e->mo->pfree) e->mo->pfree(e->stage, NULL, NULL);
+    for (int i = 0; i < MAX_REG_SURFS; i++) {
+        if (s->reg[i].used) reg_free_phy(s, &s->reg[i]);
+    }
     if (e->mo && e->mo->close) e->mo->close();
     free(e->bs_buf);
     memset(e, 0, sizeof(*e));
@@ -651,10 +655,21 @@ static RegSurf *find_reg_surf(Session *s, int32_t surface_id)
     return NULL;
 }
 
+static void reg_free_phy(Session *s, RegSurf *sf)
+{
+    if (!sf || !sf->phy_ok || !sf->phy || sf->fd < 0) return;
+    struct ScMemOpsS *mo = s->enc.mo;
+    if (mo && mo->free_phy_by_fd)
+        mo->free_phy_by_fd(sf->fd, sf->phy);
+    sf->phy = 0;
+    sf->phy_ok = 0;
+}
+
 static void reg_remove(Session *s, int32_t surface_id)
 {
     for (int i = 0; i < MAX_REG_SURFS; i++) {
         if (s->reg[i].used && s->reg[i].surface_id == surface_id) {
+            reg_free_phy(s, &s->reg[i]);
             if (s->reg[i].map) munmap(s->reg[i].map, s->reg[i].size);
             if (s->reg[i].fd >= 0) close(s->reg[i].fd);
             memset(&s->reg[i], 0, sizeof(s->reg[i]));
@@ -667,6 +682,7 @@ static void reg_clear(Session *s)
 {
     for (int i = 0; i < MAX_REG_SURFS; i++) {
         if (s->reg[i].used) {
+            reg_free_phy(s, &s->reg[i]);
             if (s->reg[i].map) munmap(s->reg[i].map, s->reg[i].size);
             if (s->reg[i].fd >= 0) close(s->reg[i].fd);
             memset(&s->reg[i], 0, sizeof(s->reg[i]));
@@ -2016,7 +2032,12 @@ static void *client_thread(void *arg)
                 send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
             }
         } else if (m.op == CEDAR_OP_UNREG_SURFACE) {
-            reg_remove(&s, m.surface);
+            if (s.enc.mo && cedar_lock_ms(2000) == 0) {
+                reg_remove(&s, m.surface);
+                pthread_mutex_unlock(&cedar_lock);
+            } else {
+                reg_remove(&s, m.surface);
+            }
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
         } else if (m.op == CEDAR_OP_ENC_PROBE) {
             int ok = enc_probe_codec(m.codec);

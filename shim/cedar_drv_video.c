@@ -406,32 +406,14 @@ static struct {
     CedarEnc *q[ENC_RETIRE_MAX];
     int n;
     int started;
-    volatile uint64_t deadline_ms;   /* 0 = no teardown in progress */
 } g_retire = {
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .cv = PTHREAD_COND_INITIALIZER,
 };
 
-static void *enc_retire_watchdog(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        usleep(250 * 1000);
-        uint64_t d = g_retire.deadline_ms;
-        if (d && (uint64_t)enc_ms() > d) {
-            fprintf(stderr, "cedar_va: encoder teardown wedged, exiting for restart\n");
-            fflush(stderr);
-            _exit(1);
-        }
-    }
-    return NULL;
-}
-
 static void enc_destroy_now(CedarEnc *e)
 {
-    g_retire.deadline_ms = (uint64_t)(enc_ms() + ENC_RETIRE_TIMEOUT_MS);
     enc_destroy(e);
-    g_retire.deadline_ms = 0;
 }
 
 static void *enc_retire_thread(void *arg)
@@ -454,18 +436,12 @@ static void enc_retire(CedarEnc *e)
     if (!e) return;
     e->dying = 1;
     if (!g_retire.started) {
-        pthread_t th, wd;
+        pthread_t th;
         if (pthread_create(&th, NULL, enc_retire_thread, NULL) != 0) {
-            /* No janitor thread: destroy synchronously, but keep the watchdog. */
-            if (pthread_create(&wd, NULL, enc_retire_watchdog, NULL) == 0)
-                pthread_detach(wd);
-            g_retire.started = 1;
             enc_destroy_now(e);
             return;
         }
         pthread_detach(th);
-        if (pthread_create(&wd, NULL, enc_retire_watchdog, NULL) == 0)
-            pthread_detach(wd);
         g_retire.started = 1;
     }
     pthread_mutex_lock(&g_retire.lock);
