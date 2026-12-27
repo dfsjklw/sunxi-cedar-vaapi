@@ -48,3 +48,12 @@ Optional override:
    - Not supported / not advertised: 10-bit HEVC/H.264, AV1, VP9/VP8/MPEG-2/JPEG, HEVC encode, AFBC/LBC compressed output, and untimed B-frame reordering guarantees beyond sequential IPPP.
 5. **Single-VE Serialization**
    - A527 has a single VE core shared by decode and encode via `/tmp/cedar-vpu.lock` (`flock`). Concurrent decode+encode in-process is serialized by design on A527.
+
+## References & Acknowledgements
+
+Thanks to the following projects and contributors whose work informed this branch:
+
+- **[`CodeChenL/libva-cedarc`](https://github.com/CodeChenL/libva-cedarc)** (Jiali Chen) — A733 / Cubie A7A Rust VA-API backend. Inspired the single-`.so` daemon-less architecture and zero-copy linear NV12 DMA-BUF / `PRIME2` export design, and provided the A733 `VE0`/`VE2` hardware-block and ABI reference documentation (`docs/A733-SPEC-PERFORMANCE.md`, `docs/CAPABILITIES.md`, `native/fbm_hook.h`). No code was copied from it; A5E uses Allwinner's public `bGpuBufValid = 1` / `SetVideoFbmBufAddress` API instead of private `libfbm.so` symbol hooking.
+- **Community PR #1 (`myxxr`)** — Orange Pi 4 Pro (A733) test report that helped clarify the A527 vs A733 compatibility boundaries and drove the `v0.1.6` VE-node detection changes.
+- **Allwinner `libcedarc`** — Public vendor headers (`vdecoder.h`, `vencoder.h`, `sc_interface.h`, `vbasetype.h`) shipped in `libcedarc-dev 1.0.5` on Radxa Cubie A5E.
+- **Rockchip community VA-API work** — Earlier reference for H.264 SPS/PPS Annex-B reconstruction and `vaQuerySurfaceAttributes` handling shared via `../shim/`.
