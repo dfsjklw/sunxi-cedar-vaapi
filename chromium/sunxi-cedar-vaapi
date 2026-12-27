@@ -1,3 +1,10 @@
 # Allwinner A527 / Radxa Cubie A5E (Mali-G57 Panfrost + CedarX VA-API)
 # Install to /etc/chromium.d/sunxi-cedar-vaapi
-export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --ozone-platform=wayland --use-gl=angle --use-angle=gles --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-features=VaapiVideoDecodeLinuxGL --disable-features=Vulkan"
+_ozone_flag=""
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    _ozone_flag="--ozone-platform=wayland"
+elif [ -n "${DISPLAY:-}" ]; then
+    _ozone_flag="--ozone-platform=x11"
+fi
+export CHROMIUM_FLAGS="$CHROMIUM_FLAGS $_ozone_flag --use-gl=angle --use-angle=gles --ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --enable-features=VaapiVideoDecodeLinuxGL --disable-features=Vulkan"
+unset _ozone_flag
