@@ -31,11 +31,14 @@ cedar-vad  (isolated resident daemon, 3s VE watchdog, in-process cedar_lock)
 | --- | --- | --- |
 | Chromium 156 (stock Debian) | H.264 720p60 VLD | **Verified** (full color, direct-write `direct=173 copied=0 pool=0/0`, `errors=0`) |
 | Chromium 156 (stock Debian) | HEVC (H.265) 720p30 VLD | **Verified** (full color, `144/144` delivered, `sync=0/0`, `errors=0`) |
+| mpv 0.40.0 | H.264 / HEVC VLD | **Verified** (HEVC `--hwdec=vaapi`: `91/92`, `sync=91/0`; H.264/HEVC `--hwdec=vaapi-copy`: `92/94` & `92/94`, `errors=0`) |
 | FFmpeg 7.1.6 (stock Debian) | H.264 / HEVC VLD | **Verified** (~2.5× lower user CPU vs SW, `errors=0`) |
 | FFmpeg 7.1.6 (stock Debian) | H.264 `h264_vaapi` EncSlice | **Verified** (daemon-hosted: `60/60` 720p + `825` frames 1080p) |
 | IOMMU churn stress test | H.264 720p EncSlice | **Verified** (`200/200` create/encode/unregister/destroy, 0 `dmesg` errors) |
 | `va_client_frames` regression | H.264 720p pipe | **Verified** (`90/90` frames byte-identical) |
 | Sunshine / Moonlight-qt | H.264 enc / H.264+HEVC dec | **Verified** |
+| Firefox ESR 153 | H.264 VLD | **Known Limitation** (loads driver with `MOZ_DISABLE_RDD_SANDBOX=1`, but synchronous 1-frame `vaSyncSurface` stalls on CedarX H.264 byte-stream lag and falls back to SW) |
+| VLC 3.0.24 (Wayland/Sway) | H.264 / HEVC VLD | **Blocked by VLC vout** (VLC 3.x `gl`/`gles2` vout fails before opening VA-API on Sway) |
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW comparisons.
 
@@ -64,6 +67,9 @@ sudo systemctl restart cedar-vad
 
 # 4. (Optional) Enable GPU rendering + VA-API H.264/HEVC in stock Debian Chromium
 sudo make install-chromium
+
+# 5. (Optional) Recommended mpv config (~/.config/mpv/mpv.conf) for H.264 & HEVC
+printf "hwdec=vaapi-copy\nvo=gpu\n" > ~/.config/mpv/mpv.conf
 ```
 
 ## Build a Debian Package (`.deb`)

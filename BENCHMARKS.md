@@ -80,3 +80,32 @@ cedar-vad: session 1280x720 done: fps=37.6 aus=348 pics=173 delivered=173 zeroco
 - `cedar_vad_v2.c` compiles cleanly with `-Wall -Wextra` against `1.0.1` headers (`COMPILE_101_OK`).
 - Host unit tests (`make test`): `ALL PS TESTS PASSED`.
 
+## 5. Additional Client Matrix (`mpv`, `Firefox ESR`, `VLC`)
+
+### `mpv 0.40.0` (Wayland / Sway)
+- **HEVC `--hwdec=vaapi`** (`VO: [gpu] 1280x720 vaapi[nv12]`):
+  ```text
+  cedar-vad: session 1280x720 done: fps=27.6 aus=92 pics=91 delivered=91 zerocopy=0 copied=91 direct=0 peak_held=0 peak_out=4 sync=91/0 evicted=0 errors=0 rebuilt=0 calls=482 dec_ms=331 copy_ms=126 (alloc=2 map=0 mem=121 sync=1) pool=87/4 deferred=0 no_pic=0
+  ```
+- **H.264 `--hwdec=vaapi-copy`** (`VO: [gpu] 1280x720 nv12`):
+  ```text
+  cedar-vad: session 1280x720 done: fps=28.6 aus=94 pics=92 delivered=92 zerocopy=0 copied=92 direct=0 peak_held=0 peak_out=2 sync=114/110 evicted=0 errors=0 rebuilt=0 calls=732 dec_ms=622 copy_ms=114 (alloc=1 map=0 mem=111 sync=0) pool=90/2 deferred=0 no_pic=0
+  ```
+- **HEVC `--hwdec=vaapi-copy`** (`VO: [gpu] 1280x720 nv12`):
+  ```text
+  cedar-vad: session 1280x720 done: fps=28.2 aus=94 pics=93 delivered=92 zerocopy=0 copied=93 direct=0 peak_held=0 peak_out=4 sync=92/0 evicted=0 errors=0 rebuilt=0 calls=493 dec_ms=322 copy_ms=127 (alloc=2 map=0 mem=122 sync=0) pool=89/4 deferred=0 no_pic=0
+  ```
+- *Note*: H.264 `--hwdec=vaapi` (zero-copy EGL) stalls on `vaSyncSurface` (`aus=10 pics=7 delivered=3 sync=108/106`); use `hwdec=vaapi-copy` for both H.264 and HEVC out of the box.
+
+### `Firefox ESR 153.9.0esr`
+- With `MOZ_ENABLE_WAYLAND=1 MOZ_DISABLE_RDD_SANDBOX=1` and `media.ffmpeg.vaapi.enabled=true`, Firefox loads `cedar_drv_video.so` in its RDD process and decodes the first 2 frames:
+  ```text
+  cedar_va: vaSyncSurface timeout (surface 2 token 1002)
+  cedar-vad: session 1280x720 done: fps=3.1 aus=2 pics=2 delivered=1 zerocopy=0 copied=2 direct=0 peak_held=0 peak_out=2 sync=53/53 evicted=0 errors=0 rebuilt=0 calls=276 dec_ms=11 copy_ms=4 (alloc=1 map=0 mem=3 sync=0) pool=0/2 deferred=0 no_pic=0
+  ```
+- Root cause: Firefox runs strictly synchronous 1-frame-in / `vaSyncSurface`-out decode, which hits CedarX's inherent 1–2 frame H.264 byte-stream lag and falls back to software decode.
+
+### `VLC 3.0.24` (Wayland / Sway)
+- Even with `qtwayland5` installed, VLC reaches `avcodec decoder debug: trying format vaapi` but fails in `vout display` (`gl/gles2/xcb vout display error: parent window not available`) before opening `cedar_drv_video.so` on Sway.
+
+
