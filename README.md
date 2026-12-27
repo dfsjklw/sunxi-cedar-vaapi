@@ -1,51 +1,53 @@
 # sunxi-cedar-vaapi
 
-A standard **VA-API 1.22** compatibility layer for **Allwinner A523 / A527 / T527 (sun55i)** boards (tested on **Radxa Cubie A5E**, Debian 13 Trixie, BSP kernel `6.6.98-2-aw2607` with `sunxi_ve` + `panfrost`).
+A standard **VA-API 1.22** compatibility layer for **Allwinner A523 / A527 / T527 (`sun55i`)** boards (tested on **Radxa Cubie A5E**, Debian 13 Trixie, BSP kernel `6.6.98-2-aw2607` with `sunxi_ve` + `panfrost`).
 
-It bridges standard VA-API clients (**unmodified Chromium, FFmpeg, Moonlight, Sunshine**) to Allwinner's proprietary CedarX libraries (`libvdecoder.so` / `libvencoder.so`) via `dlopen` — **no vendor blobs are bundled in this repository**.
+It bridges standard VA-API clients (**unmodified Chromium, FFmpeg, Moonlight, Sunshine**) to Allwinner's proprietary CedarX libraries (`libvdecoder.so` / `libvencoder.so`) via `dlopen` inside an isolated resident daemon — **no vendor blobs are bundled in this repository**, and `cedar_drv_video.so` itself has **zero vendor library dependencies**.
 
-## Architecture
+![Radxa Cubie A5E Chromium 156 VA-API Demo](docs/a5e_chromium_vaapi_demo.png)
+
+## Architecture (`v0.1.5`)
 
 ```text
 Standard VA-API Clients (Chromium, FFmpeg, Moonlight, Sunshine)
         │  VA-API 1.22 (H.264 / HEVC VLD, H.264 EncSlice)
         ▼
-cedar_drv_video.so  (panfrost_drv_video.so symlink)
-  ├─ Decode: H.264 SPS/PPS & HEVC VPS/SPS/PPS + slice RPS reconstruction
-  │          export-before-decode surface materialization
-  │          │  AF_UNIX SOCK_SEQPACKET (dma-buf SCM_RIGHTS)
-  │          ▼
-  │       cedar-vad  (isolated resident daemon, 3s VE watchdog)
-  │          └─ dlopen(libvdecoder.so) -> /dev/cedar_dev
-  │             per-session pre-mapped dma-heap buffer pool
-  └─ Encode: in-process dlopen(libvencoder.so) -> /dev/cedar_dev
-             zero-copy physical address via MemAdapter get_phy_by_fd()
-
-Single VE core arbitration: frame-level flock (/run/cedar-vad/vpu.lock)
+cedar_drv_video.so  (panfrost_drv_video.so symlink — 100% vendor-free!)
+  ├─ Decode: H.264 SPS/PPS (+ VUI) & HEVC VPS/SPS/PPS + slice RPS reconstruction
+  │          SCM_RIGHTS pre-registered dma-buf direct-write (single copy)
+  │          low-latency IPPP direct surface delivery (avoids pool wraparound)
+  └─ Encode: lightweight IPC proxy (2 MB SOCK_SEQPACKET buffer, no _exit watchdog)
+        │
+        │  AF_UNIX SOCK_SEQPACKET (dma-buf SCM_RIGHTS)
+        ▼
+cedar-vad  (isolated resident daemon, 3s VE watchdog, in-process cedar_lock)
+  ├─ dlopen(libvdecoder.so) -> /dev/cedar_dev (direct-write + dma-heap pool)
+  └─ dlopen(libvencoder.so) -> /dev/cedar_dev (zero-copy phy + free_phy_by_fd)
 ```
 
 ## Verified Matrix (Radxa Cubie A5E, Debian 13, Mesa 25.0.7)
 
 | Client | Codec | Status |
 | --- | --- | --- |
-| Chromium 156 (stock Debian) | H.264 720p60 VLD | **Verified** (full color, 60 fps, `265/265` delivered, 98.1% pool hit rate) |
-| Chromium 156 (stock Debian) | HEVC (H.265) 720p30 VLD | **Verified** (full color, `144/144` delivered, `sync=0/0`, 98.6% pool hit rate) |
-| FFmpeg 7.1.6 (stock Debian) | H.264 VLD | **Verified** (bit-exact pixel output) |
-| FFmpeg 7.1.6 (stock Debian) | HEVC (H.265) VLD | **Verified** (77.5 fps, `89/90` frames, `errors=0`) |
-| `va_client_frames` regression | H.264 720p pipe | **Verified** (90/90 frames byte-identical) |
-| Sunshine (VA-API encode) | H.264 1080p EncSlice | **Verified** (zero-copy physical input) |
-| Moonlight-qt (VA-API decode) | H.264 / HEVC VLD | **Verified** |
+| Chromium 156 (stock Debian) | H.264 720p60 VLD | **Verified** (full color, direct-write `direct=173 copied=0 pool=0/0`, `errors=0`) |
+| Chromium 156 (stock Debian) | HEVC (H.265) 720p30 VLD | **Verified** (full color, `144/144` delivered, `sync=0/0`, `errors=0`) |
+| FFmpeg 7.1.6 (stock Debian) | H.264 / HEVC VLD | **Verified** (~2.5× lower user CPU vs SW, `errors=0`) |
+| FFmpeg 7.1.6 (stock Debian) | H.264 `h264_vaapi` EncSlice | **Verified** (daemon-hosted: `60/60` 720p + `825` frames 1080p) |
+| IOMMU churn stress test | H.264 720p EncSlice | **Verified** (`200/200` create/encode/unregister/destroy, 0 `dmesg` errors) |
+| `va_client_frames` regression | H.264 720p pipe | **Verified** (`90/90` frames byte-identical) |
+| Sunshine / Moonlight-qt | H.264 enc / H.264+HEVC dec | **Verified** |
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW comparisons.
 
 ## Hardware & ABI Notes
 
-- **Required vendor package**: `libcedarc-dev` (tested with `1.0.5`, compiled with `-DTINA_LINUX_SUPPORT=1`).
+- **Required vendor package**: `libcedarc-dev` (compiled with `-DTINA_LINUX_SUPPORT=1`). Header, symbol, and compilation compatibility are verified against **both** `a527-trixie-test` (`1.0.5`, identical to `a733-trixie`) and official `a527-bullseye` (`1.0.1`).
 - **HEVC encoding is not supported** by the A527 hardware/vendor library (`ic 12011`: `H265EncOpen` returns unsupported). `vaQueryConfigEntrypoints` advertises `EncSlice` for H.264 only.
 - **No mainline V4L2 M2M/Stateless driver**: this targets the Radxa/Allwinner BSP kernel exposing `/dev/cedar_dev` and `/dev/dma_heap/system`.
+- **Allwinner `/dev/g2d`**: on Radxa BSP `6.6.98-2-aw2607`, `g2d_sunxi` fails with `mbus clock get failed` / `G2D irq pending flag timeout`, so `cedar-vad` uses a single direct CPU `memcpy` (`1.40 ms` per 1080p NV12 frame).
 - **Vulkan / WebGPU**: not supported on Mali-G57 (Valhall v9 / JM) under Mesa 25.0 PanVK; Chromium uses ANGLE GLES 3.1 on Wayland.
 
-## Build & Install
+## Build, Test & Install
 
 ```sh
 # 1. Install build dependencies and vendor CedarX headers/runtime
@@ -54,8 +56,9 @@ sudo apt-get install -y gcc make libva-dev libcedarc-dev
 # 2. Create the dedicated unprivileged service user (once)
 sudo useradd -r -s /usr/sbin/nologin -G video cedar-vad || true
 
-# 3. Build and install
+# 3. Build, run parameter-set unit tests, and install
 make
+make test
 sudo make install
 sudo systemctl restart cedar-vad
 

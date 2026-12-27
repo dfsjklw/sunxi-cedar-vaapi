@@ -58,3 +58,25 @@ cedar-vad: session 1280x720 done: fps=61.8 aus=90 pics=90 delivered=90 zerocopy=
 | --- | --- | --- |
 | `copy_ms` | 250 ms (`alloc=43`, `map=13`, `sync=30`) | **109–121 ms** (`alloc=14`, `map=0`, `sync=0`) |
 | Speedup | 1.0× | **~2.2× faster copy-out** |
+
+## 4. `v0.1.5` Direct-Write, Daemon-Hosted Encode & ABI Checks
+
+### Chromium 156 live H.264 720p60 (`SCM_RIGHTS` single-copy direct-write)
+```text
+cedar-vad: ResetVideoDecoder done (no_pic=0)
+cedar-vad: session 1280x720 done: fps=37.6 aus=348 pics=173 delivered=173 zerocopy=0 copied=0 direct=173 peak_held=0 peak_out=0 sync=0/0 evicted=0 errors=0 rebuilt=0 calls=1913 dec_ms=1710 copy_ms=190 (alloc=0 map=0 mem=174 sync=15) pool=0/0 deferred=0 no_pic=0
+```
+- **Single-copy confirmed**: `direct=173`, `copied=0`, `pool=0/0`, `alloc=0`, `map=0`, `errors=0`, `evicted=0`
+- **1080p NV12 single-copy microbenchmark**: `1.40 ms/frame` (CPU `memcpy`) vs `g2d_sunxi` failing with `G2D irq pending flag timeout` (`105 ms`, `rc=-1`).
+
+### Daemon-hosted H.264 hardware encode (`cedar_drv_video.so` vendor-free)
+- `ldd` / `strings` check on `cedar_drv_video.so`: **0** references to `libvencoder.so`, `libvdecoder.so`, or `libMemAdapter.so`.
+- `ffmpeg -c:v h264_vaapi` 720p30 2s: `108 KB`, **`60/60`** valid H.264 frames (`ffprobe` + `ffmpeg` decode OK).
+- Live 1080p encode session journal: `cedar-vad: enc session 1920x1088 done: frames=825`.
+- **IOMMU churn stress test** (`free_phy_by_fd()` cleanup): **`200/200`** consecutive fresh dma-buf allocate / register / encode / unregister / close cycles, **0** `iommu` or `ion_alloc_get_phy` errors in `dmesg`.
+
+### `libcedarc-dev` ABI check (`1.0.1` vs `1.0.5`)
+- Extracted `libcedarc-dev 1.0.1` from official `a527-bullseye` repo: `vdecoder.h`, `sc_interface.h`, and `vbasetype.h` have **0 lines of diff** vs `1.0.5`; `vencoder.h` only adds 2 unused extension entries.
+- `cedar_vad_v2.c` compiles cleanly with `-Wall -Wextra` against `1.0.1` headers (`COMPILE_101_OK`).
+- Host unit tests (`make test`): `ALL PS TESTS PASSED`.
+
