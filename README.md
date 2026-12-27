@@ -42,6 +42,11 @@ cedar-vad  (isolated resident daemon, 3s VE watchdog, in-process cedar_lock)
 
 See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW comparisons.
 
+## Community Test Reports
+
+- **Orange Pi 4 Pro (Allwinner A733 / `sun60iw2`)** — Ubuntu 26.04, BSP `6.6.98-sun60iw2`, `libcedarc-dev 1.0.7`: builds cleanly, `make test` passes, FFmpeg VA-API H.264/HEVC decode and H.264/HEVC encode verified (Chromium/mpv untested; no `/dev/dri/renderD128`). See [docs/A733_TEST_REPORT.md](docs/A733_TEST_REPORT.md).
+
+
 ## Hardware & ABI Notes
 
 - **Required vendor package**: `libcedarc-dev` (compiled with `-DTINA_LINUX_SUPPORT=1`). Header, symbol, and compilation compatibility are verified against **both** `a527-trixie-test` (`1.0.5`, identical to `a733-trixie`) and official `a527-bullseye` (`1.0.1`).
