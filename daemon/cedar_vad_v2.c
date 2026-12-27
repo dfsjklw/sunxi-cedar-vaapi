@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
 #include <linux/dma-heap.h>
 #include <linux/dma-buf.h>
 #include <pthread.h>
@@ -305,10 +306,58 @@ typedef struct {
 static VencApi g_venc;
 static int g_h265_enc_ok = -1;
 
+/* SoC-agnostic VE concurrency policy:
+ *  - VE_MODE_SHARED (default when 1 /dev/cedar_dev* node): decode & encode share cedar_lock + vpu.lock
+ *  - VE_MODE_SPLIT  (default when >=2 /dev/cedar_dev* nodes): decode & encode use independent locks
+ *  - VE_MODE_FREE   (CEDAR_VAD_VE_MODE=free): no global encode mutex (kernel/libcedarc schedules) */
+enum { VE_MODE_SHARED = 0, VE_MODE_SPLIT = 1, VE_MODE_FREE = 2 };
+static int g_ve_mode = VE_MODE_SHARED;
+static int g_ve_count = 1;
+static pthread_mutex_t enc_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void ve_op_begin(int tag);
 static void ve_op_end(void);
 static int cedar_lock_ms(int ms);
 static void reg_free_phy(Session *s, RegSurf *sf);
+
+static int enc_lock_ms(int ms)
+{
+    if (g_ve_mode == VE_MODE_FREE) return 0;
+    if (g_ve_mode == VE_MODE_SHARED) return cedar_lock_ms(ms);
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    return pthread_mutex_timedlock(&enc_lock, &ts);
+}
+
+static void enc_unlock(void)
+{
+    if (g_ve_mode == VE_MODE_SHARED) pthread_mutex_unlock(&cedar_lock);
+    else if (g_ve_mode == VE_MODE_SPLIT) pthread_mutex_unlock(&enc_lock);
+}
+
+static void ve_detect_mode(void)
+{
+    glob_t g;
+    memset(&g, 0, sizeof(g));
+    if (glob("/dev/cedar_dev*", 0, NULL, &g) == 0 && g.gl_pathc > 0)
+        g_ve_count = (int)g.gl_pathc;
+    else
+        g_ve_count = 1;
+    globfree(&g);
+
+    const char *env = getenv("CEDAR_VAD_VE_MODE");
+    if (env && strcmp(env, "shared") == 0) g_ve_mode = VE_MODE_SHARED;
+    else if (env && strcmp(env, "split") == 0) g_ve_mode = VE_MODE_SPLIT;
+    else if (env && strcmp(env, "free") == 0) g_ve_mode = VE_MODE_FREE;
+    else g_ve_mode = (g_ve_count >= 2) ? VE_MODE_SPLIT : VE_MODE_SHARED;
+
+    const char *name = g_ve_mode == VE_MODE_FREE ? "free" :
+                       g_ve_mode == VE_MODE_SPLIT ? "split" : "shared";
+    fprintf(stderr, "cedar-vad: detected %d VE device(s), ve_mode=%s\n", g_ve_count, name);
+}
 
 static int venc_load(void)
 {
@@ -341,14 +390,14 @@ static int enc_probe_codec(int codec)
     if (vcodec != VENC_CODEC_H265) return 1;
     if (g_h265_enc_ok >= 0) return g_h265_enc_ok;
     if (venc_load() != 0 || !cx.memops) { g_h265_enc_ok = 0; return 0; }
-    if (cedar_lock_ms(2000) != 0) return 0;
+    if (enc_lock_ms(2000) != 0) return 0;
     struct ScMemOpsS *mo = cx.memops();
     if (mo && mo->open) mo->open();
     VideoEncoder *t = g_venc.create(VENC_CODEC_H265);
     g_h265_enc_ok = (t != NULL);
     if (t) g_venc.destroy(t);
     if (mo && mo->close) mo->close();
-    pthread_mutex_unlock(&cedar_lock);
+    enc_unlock();
     return g_h265_enc_ok;
 }
 
@@ -375,7 +424,7 @@ static void enc_session_destroy_locked(Session *s)
 static int enc_session_create(Session *s, int codec, int w, int h)
 {
     if (venc_load() != 0 || !cx.memops) return -1;
-    if (cedar_lock_ms(2000) != 0) return -1;
+    if (enc_lock_ms(2000) != 0) return -1;
     enc_session_destroy_locked(s);
     EncSession *e = &s->enc;
     e->w = w;
@@ -385,7 +434,7 @@ static int enc_session_create(Session *s, int codec, int w, int h)
     e->bitrate = 4000000;
     e->gop = 30;
     e->mo = cx.memops();
-    if (!e->mo) { pthread_mutex_unlock(&cedar_lock); return -1; }
+    if (!e->mo) { enc_unlock(); return -1; }
     if (e->mo->open) e->mo->open();
     ve_op_begin(10);
     e->enc = g_venc.create(e->codec);
@@ -393,10 +442,10 @@ static int enc_session_create(Session *s, int codec, int w, int h)
     if (!e->enc) {
         if (e->mo->close) e->mo->close();
         memset(e, 0, sizeof(*e));
-        pthread_mutex_unlock(&cedar_lock);
+        enc_unlock();
         return -1;
     }
-    pthread_mutex_unlock(&cedar_lock);
+    enc_unlock();
     return 0;
 }
 
@@ -2032,9 +2081,9 @@ static void *client_thread(void *arg)
                 send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
             }
         } else if (m.op == CEDAR_OP_UNREG_SURFACE) {
-            if (s.enc.mo && cedar_lock_ms(2000) == 0) {
+            if (s.enc.mo && enc_lock_ms(2000) == 0) {
                 reg_remove(&s, m.surface);
-                pthread_mutex_unlock(&cedar_lock);
+                enc_unlock();
             } else {
                 reg_remove(&s, m.surface);
             }
@@ -2056,13 +2105,13 @@ static void *client_thread(void *arg)
             RegSurf *sf = find_reg_surf(&s, m.surface);
             uint32_t bs_len = 0;
             int rc = -1;
-            if (sf && cedar_lock_ms(2000) == 0) {
-                int vpu_locked = vpu_lock_acquire();
+            if (sf && enc_lock_ms(2000) == 0) {
+                int vpu_locked = (g_ve_mode == VE_MODE_SHARED) ? vpu_lock_acquire() : 0;
                 rc = enc_session_frame_locked(&s, sf,
                                               (m.flags & CEDAR_ENC_FLAG_FORCE_IDR) != 0,
                                               &bs_len);
-                vpu_lock_release(vpu_locked);
-                pthread_mutex_unlock(&cedar_lock);
+                if (g_ve_mode == VE_MODE_SHARED) vpu_lock_release(vpu_locked);
+                enc_unlock();
             }
             if (rc == 0 && bs_len > 0 && s.enc.bs_buf) {
                 CedarReply er;
@@ -2085,16 +2134,16 @@ static void *client_thread(void *arg)
                 send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
             }
         } else if (m.op == CEDAR_OP_ENC_DESTROY) {
-            if (cedar_lock_ms(2000) == 0) {
+            if (enc_lock_ms(2000) == 0) {
                 enc_session_destroy_locked(&s);
-                pthread_mutex_unlock(&cedar_lock);
+                enc_unlock();
             }
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
         } else if (m.op == CEDAR_OP_DESTROY) {
             session_clear(&s);
-            if (cedar_lock_ms(2000) == 0) {
+            if (enc_lock_ms(2000) == 0) {
                 enc_session_destroy_locked(&s);
-                pthread_mutex_unlock(&cedar_lock);
+                enc_unlock();
             }
             reg_clear(&s);
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
@@ -2103,9 +2152,9 @@ static void *client_thread(void *arg)
         }
     }
     session_clear(&s);
-    if (cedar_lock_ms(2000) == 0) {
+    if (enc_lock_ms(2000) == 0) {
         enc_session_destroy_locked(&s);
-        pthread_mutex_unlock(&cedar_lock);
+        enc_unlock();
     }
     reg_clear(&s);
     free(rx);
@@ -2122,6 +2171,7 @@ int main(int argc, char **argv)
 {
     const char *sockpath = argc > 1 ? argv[1] : CEDAR_IPC_SOCKET_USER;
     if (cedar_load() < 0) return 1;
+    ve_detect_mode();
     signal(SIGPIPE, SIG_IGN);
 
     int lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);

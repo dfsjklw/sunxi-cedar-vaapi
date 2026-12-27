@@ -21,6 +21,7 @@ PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX
 MemoryMax=1G
 DeviceAllow=/dev/cedar_dev rw
+DeviceAllow=/dev/cedar_dev_ve2 rw
 DeviceAllow=/dev/dma_heap/system rw
 DeviceAllow=/dev/dma_heap/reserved rw
 

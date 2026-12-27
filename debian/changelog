@@ -1,3 +1,16 @@
+sunxi-cedar-vaapi (0.1.6) trixie; urgency=medium
+
+  * Auto-detect /dev/cedar_dev* VE device nodes (e.g. separate decoder
+    /dev/cedar_dev and encoder /dev/cedar_dev_ve2 on A733): shared lock
+    (1 node), split decode/encode locks (>=2 nodes), or free mode via
+    CEDAR_VAD_VE_MODE=shared|split|free. Concurrent throughput on dual-node
+    SoCs still needs real-device verification.
+  * Add CEDAR_VA_MAX_WIDTH / CEDAR_VA_MAX_HEIGHT overrides for >1080p SoCs.
+  * Allow /dev/cedar_dev_ve2 in cedar-vad.service.
+  * Include A733 (Orange Pi 4 Pro) community test report (PR #1).
+
+ -- dfsjklw <2606945861@qq.com>  Sun, 27 Dec 2026 23:35:00 +0800
+
 sunxi-cedar-vaapi (0.1.5) trixie; urgency=medium
 
   * Release IOMMU mappings via memops->free_phy_by_fd() on surface unregister

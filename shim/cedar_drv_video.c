@@ -731,11 +731,21 @@ static VAStatus d_query_entrypoints(VADriverContextP ctx, VAProfile profile,
     RET(VA_STATUS_SUCCESS);
 }
 
+static int max_pic_dim(const char *env, int def)
+{
+    const char *v = getenv(env);
+    if (!v || !*v) return def;
+    int n = atoi(v);
+    return (n >= 16 && n <= 16384) ? n : def;
+}
+
 static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint e,
                                  VAConfigAttrib *attrs, int num)
 {
     LOCK();
     (void)ctx; (void)p;
+    int max_w = max_pic_dim("CEDAR_VA_MAX_WIDTH", 1920);
+    int max_h = max_pic_dim("CEDAR_VA_MAX_HEIGHT", 1088);
     if (dbg()) { for (int i = 0; i < num; i++) fprintf(stderr, "cedar_va: get attr type=0x%x ep=%d\n", attrs[i].type, (int)e); }
     for (int i = 0; i < num; i++) {
         if (e == VAEntrypointEncSlice) {
@@ -748,8 +758,8 @@ static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint
             case VAConfigAttribEncMaxRefFrames:
                 /* one L0 reference, no L1: IPPP with a single past frame */
                 attrs[i].value = 1; break;
-            case VAConfigAttribMaxPictureWidth: attrs[i].value = 1920; break;
-            case VAConfigAttribMaxPictureHeight: attrs[i].value = 1088; break;
+            case VAConfigAttribMaxPictureWidth: attrs[i].value = (uint32_t)max_w; break;
+            case VAConfigAttribMaxPictureHeight: attrs[i].value = (uint32_t)max_h; break;
             default: attrs[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
             }
             continue;
@@ -757,8 +767,8 @@ static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint
         switch (attrs[i].type) {
         case VAConfigAttribRTFormat: attrs[i].value = VA_RT_FORMAT_YUV420; break;
         case VAConfigAttribDecSliceMode: attrs[i].value = VA_DEC_SLICE_MODE_NORMAL; break;
-        case VAConfigAttribMaxPictureWidth: attrs[i].value = 1920; break;
-        case VAConfigAttribMaxPictureHeight: attrs[i].value = 1088; break;
+        case VAConfigAttribMaxPictureWidth: attrs[i].value = (uint32_t)max_w; break;
+        case VAConfigAttribMaxPictureHeight: attrs[i].value = (uint32_t)max_h; break;
         default: attrs[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
         }
     }
@@ -2103,11 +2113,11 @@ static VAStatus d_query_surface_attributes(VADriverContextP ctx, VAConfigID conf
     attrs[5].type = VASurfaceAttribMaxWidth;
     attrs[5].flags = VA_SURFACE_ATTRIB_GETTABLE;
     attrs[5].value.type = VAGenericValueTypeInteger;
-    attrs[5].value.value.i = 1920;
+    attrs[5].value.value.i = max_pic_dim("CEDAR_VA_MAX_WIDTH", 1920);
     attrs[6].type = VASurfaceAttribMaxHeight;
     attrs[6].flags = VA_SURFACE_ATTRIB_GETTABLE;
     attrs[6].value.type = VAGenericValueTypeInteger;
-    attrs[6].value.value.i = 1088;
+    attrs[6].value.value.i = max_pic_dim("CEDAR_VA_MAX_HEIGHT", 1088);
     *num = need;
     RET(VA_STATUS_SUCCESS);
 }
