@@ -88,6 +88,30 @@ LIBVA_DRIVER_NAME=cedar LIBVA_DRIVERS_PATH=/usr/lib/aarch64-linux-gnu/dri \
     vainfo --display drm --device /dev/dri/renderD128
 ```
 
+## Client Usage Tips
+
+### `mpv` (Recommended Local Video Player)
+For reliable out-of-the-box hardware decoding of **both H.264 and HEVC**, add the following to `~/.config/mpv/mpv.conf` (or `/etc/mpv/mpv.conf`):
+
+```ini
+hwdec=vaapi-copy
+vo=gpu
+```
+
+- For **HEVC-only** playback with direct EGL DMA-BUF rendering:
+  ```sh
+  mpv --hwdec=vaapi --vo=gpu --gpu-context=wayland <video.mp4>
+  ```
+- Avoid `--hwdec=vaapi` for H.264 in `mpv` (it stalls on `vaSyncSurface` due to CedarX's byte-stream pipeline lag); `hwdec=vaapi-copy` handles both codecs cleanly.
+- `LIBVA_DRIVER_NAME=cedar` is auto-selected via the `panfrost_drv_video.so` symlink on Panfrost/Wayland.
+
+### `Firefox ESR` (Use Chromium for Hardware Video Decode)
+Firefox VA-API is **not recommended** on CedarX today for two reasons:
+1. Firefox's RDD seccomp sandbox blocks access to `/run/cedar-vad/control.sock` unless `MOZ_DISABLE_RDD_SANDBOX=1` is set.
+2. Firefox uses a strictly synchronous 1-frame-in / `vaSyncSurface`-out decode loop, which hits CedarX's inherent 1–2 frame H.264 byte-stream lag (`vaSyncSurface timeout` on frame 2) and falls back to software decoding.
+
+**Recommendation:** Use **stock Debian Chromium** (`sudo make install-chromium`) for hardware-accelerated web video, WebGL2, and low-latency WebRTC streaming on Cubie A5E. If you prefer Firefox for browsing, leave video decoding on its default software path (no extra flags needed).
+
 ## Credits & License
 
 Licensed under **LGPL-2.1-or-later**. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
