@@ -467,13 +467,14 @@ static int enc_ensure_init_locked(EncSession *e)
 {
     if (e->inited) return 0;
     int zero = 0;
-    int is_4k = (e->w > 1920 || e->h > 1088);
+    /* Level 5.1 covers >1080p resolutions including 1440p/2K and 4K. */
+    int over_1080p = (e->w > 1920 || e->h > 1088);
     if (e->codec == VENC_CODEC_H265) {
         VencH265Param hp;
         memset(&hp, 0, sizeof(hp));
         hp.idr_period = e->gop;
         hp.sProfileLevel.nProfile = VENC_H265ProfileMain;
-        hp.sProfileLevel.nLevel = is_4k ? VENC_H265Level51 : VENC_H265Level41;
+        hp.sProfileLevel.nLevel = over_1080p ? VENC_H265Level51 : VENC_H265Level41;
         hp.sQPRange.nMinqp = 20;
         hp.sQPRange.nMaxqp = 50;
         hp.nFramerate = e->fps;
@@ -489,7 +490,7 @@ static int enc_ensure_init_locked(EncSession *e)
         VencH264Param hp;
         memset(&hp, 0, sizeof(hp));
         hp.sProfileLevel.nProfile = VENC_H264ProfileHigh;
-        hp.sProfileLevel.nLevel = is_4k ? VENC_H264Level51 : VENC_H264Level41;
+        hp.sProfileLevel.nLevel = over_1080p ? VENC_H264Level51 : VENC_H264Level41;
         hp.bEntropyCodingCABAC = 1;
         hp.sQPRange.nMinqp = 20;
         hp.sQPRange.nMaxqp = 50;
