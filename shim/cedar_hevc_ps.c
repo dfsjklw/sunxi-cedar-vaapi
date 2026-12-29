@@ -348,7 +348,7 @@ typedef struct { int poc; int used; } RpsPic;
 static int cmp_desc(const void *a, const void *b) { return ((const RpsPic *)b)->poc - ((const RpsPic *)a)->poc; }
 static int cmp_asc(const void *a, const void *b)  { return ((const RpsPic *)a)->poc - ((const RpsPic *)b)->poc; }
 
-static int hevc_rewrite_slice_rps(const uint8_t *nal, size_t len, const VAPictureParameterBufferHEVC *pp,
+static __attribute__((unused)) int hevc_rewrite_slice_rps(const uint8_t *nal, size_t len, const VAPictureParameterBufferHEVC *pp,
                            const uint8_t ref_list[2][15],
                            uint32_t data_byte_offset, uint8_t *out, size_t out_cap, size_t *data_start)
 {

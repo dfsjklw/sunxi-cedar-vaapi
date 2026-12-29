@@ -35,71 +35,13 @@ typedef struct {
 
 static int enc_ipc_send_fd(int sock, CedarMsg *m, const void *payload, size_t len, int send_fd)
 {
-    struct iovec iov[2] = {
-        { .iov_base = m, .iov_len = sizeof(*m) },
-        { .iov_base = (void *)payload, .iov_len = len },
-    };
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.msg_iov = iov;
-    msg.msg_iovlen = len ? 2 : 1;
-    if (send_fd >= 0) {
-        msg.msg_control = cbuf;
-        msg.msg_controllen = sizeof(cbuf);
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &send_fd, sizeof(int));
-    }
-    while (sendmsg(sock, &msg, MSG_NOSIGNAL) < 0) {
-        if (errno == EINTR) continue;
-        return -1;
-    }
-    return 0;
+    return cedar_ipc_send(sock, m, sizeof(*m), payload, len, send_fd);
 }
 
 static int enc_ipc_recv_to(int sock, CedarReply *r, void *payload, size_t cap,
                            int timeout_ms, int *out_fd)
 {
-    if (out_fd) *out_fd = -1;
-    if (sock < 0) return -1;
-    if (timeout_ms >= 0) {
-        struct pollfd p = { .fd = sock, .events = POLLIN, .revents = 0 };
-        int pr;
-        do { pr = poll(&p, 1, timeout_ms); } while (pr < 0 && errno == EINTR);
-        if (pr <= 0) return -1;
-    }
-    struct iovec iov[2] = {
-        { .iov_base = r, .iov_len = sizeof(*r) },
-        { .iov_base = payload, .iov_len = cap },
-    };
-    char cbuf[CMSG_SPACE(sizeof(int))];
-    struct msghdr msg;
-    memset(&msg, 0, sizeof(msg));
-    msg.msg_iov = iov;
-    msg.msg_iovlen = (payload && cap) ? 2 : 1;
-    msg.msg_control = cbuf;
-    msg.msg_controllen = sizeof(cbuf);
-    ssize_t n;
-    while ((n = recvmsg(sock, &msg, 0)) < 0) {
-        if (errno == EINTR) continue;
-        return -1;
-    }
-    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
-            int fd = -1;
-            memcpy(&fd, CMSG_DATA(c), sizeof(int));
-            if (out_fd && *out_fd < 0) *out_fd = fd;
-            else if (fd >= 0) close(fd);
-        }
-    }
-    if (n < (ssize_t)sizeof(*r)) {
-        if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
-        return -1;
-    }
-    return 0;
+    return cedar_ipc_recv(sock, r, sizeof(*r), payload, cap, timeout_ms, out_fd);
 }
 
 static int enc_connect(void)
@@ -283,23 +225,9 @@ static int enc_frame(CedarEnc *e, DSurface *sf, DBuffer *coded, int force_idr)
         return -1;
     }
     if (r.reserved[3] & CEDAR_REPLY_PAYLOAD_FD) {
-        if (rfd < 0) return -1;
-        size_t off = 0;
-        while (off < r.size) {
-            ssize_t got = pread(rfd, dst + off, r.size - off, (off_t)off);
-            if (got < 0) {
-                if (errno == EINTR) continue;
-                close(rfd);
-                return -1;
-            }
-            if (got == 0) {
-                close(rfd);
-                return -1;
-            }
-            off += (size_t)got;
-        }
-        close(rfd);
-        rfd = -1;
+        int rrc = (rfd >= 0) ? cedar_read_fd_exact(rfd, dst, r.size) : -1;
+        if (rfd >= 0) { close(rfd); rfd = -1; }
+        if (rrc != 0) return -1;
     } else if (rfd >= 0) {
         close(rfd);
     }

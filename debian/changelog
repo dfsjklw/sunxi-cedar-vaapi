@@ -1,3 +1,15 @@
+sunxi-cedar-vaapi (0.1.9) trixie; urgency=medium
+
+  * Remove dead experimental/legacy code: daemon setup_fbm()/hold_picture()
+    (and always-zero zerocopy/peak_held stats), shim enc_retire_thread,
+    unused vpu_lock.h include in shim, and legacy CEDAR_VA_PARAM_SETS /
+    CEDAR_VA_FULL_AU buffer paths.
+  * Consolidate duplicated memfd, AF_UNIX IPC, and DT capability helpers
+    into common/cedar_util.h.
+  * Silence unused-function warning on hevc_rewrite_slice_rps in make test.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 12:55:00 +0800
+
 sunxi-cedar-vaapi (0.1.8) trixie; urgency=medium
 
   * Auto-detect decode and encode max resolution in cedar-vad (DT compatible

@@ -11,10 +11,6 @@
  * net.core.wmem_max limit; larger AUs / encoded frames travel via memfd. */
 #define CEDAR_IPC_INLINE_MAX (128u * 1024u)
 
-/* Private VA buffer types used by the patched FFmpeg/moonlight VA-API path. */
-#define CEDAR_VA_PARAM_SETS 0x1000u
-#define CEDAR_VA_FULL_AU    0x1001u
-
 /* CedarMsg.flags bits */
 #define CEDAR_FLAG_LEASE      (1 << 0) /* Client sends CEDAR_OP_RELEASE when done with copy-out dma-buf */
 #define CEDAR_FLAG_ANY_READY  (1 << 1) /* Deliver oldest ready frame regardless of requested token */

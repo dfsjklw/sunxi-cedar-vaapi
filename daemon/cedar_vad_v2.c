@@ -45,6 +45,7 @@
 #include "vbasetype.h"
 
 #include "../common/cedar_ipc.h"
+#include "../common/cedar_util.h"
 #include "../common/vpu_lock.h"
 
 #define MAX_OUT 256
@@ -84,11 +85,6 @@
  * token instead of the whole system going down. */
 #define FRAME_BUDGET_SESSION (192ull << 20)
 #define FRAME_BUDGET_GLOBAL  (768ull << 20)
-
-/* CedarX allocates only 9 pictures per session (nFrameBufferNum is ignored), so
- * at most 8 may be held at once.  Frames beyond that are copied out instead. */
-/* Leave a few buffers to the decoder itself for reference frames. */
-#define HOLD_MAX_PICS 6
 
 typedef struct {
     int fd;
@@ -141,7 +137,6 @@ typedef struct {
     uint8_t *map;        /* copy-out path: persistent mmap for pool reuse */
     int width;
     int height;
-    VideoPicture *pic;   /* zero-copy path: vendor picture we hold */
     uint32_t size;
     uint32_t stride;
     uint32_t uv_offset;
@@ -170,10 +165,7 @@ typedef struct {
     uint32_t delivered;
     uint32_t evicted;
     uint32_t copy_errors;
-    uint32_t zero_copy;
     uint32_t copied;
-    uint32_t held_pics;
-    uint32_t peak_held;
     uint32_t peak_out;
     uint32_t aus_since_pic;  /* poisoned-decoder detection */
     uint32_t rebuilt;        /* decoder rebuilds caused by a stalled stream */
@@ -181,11 +173,6 @@ typedef struct {
     uint64_t last_pic_ns;
     uint32_t sync_calls;
     uint32_t sync_misses;
-    int pool_pics;
-    /* External FBM: application-owned pictures handed to CedarX. */
-    void *fbm_mem[16];
-    uint32_t fbm_size[16];
-    int n_fbm;
     struct ScMemOpsS *mo;
     uint64_t queued_bytes;
     uint64_t dec_calls;
@@ -208,17 +195,14 @@ typedef struct {
 } Session;
 
 /* A session whose vendor decoder could not be destroyed under cedar_lock.
- * Ownership of the decoder, frames and FBM moves here; the reaper thread
- * destroys it once the lock is available. */
+ * Ownership of the decoder and frames moves here; the reaper thread destroys
+ * it once the lock is available. */
 typedef struct Deferred {
     VideoDecoder *dec;
     int inited;
     FrameOut out[MAX_OUT];
     PoolBuf pool[POOL_MAX];
     int pool_n;
-    void *fbm_mem[16];
-    uint32_t fbm_size[16];
-    int n_fbm;
     struct ScMemOpsS *mo;
     uint64_t born_ns;
     struct Deferred *next;
@@ -240,10 +224,7 @@ typedef struct {
     VideoPicture *(*req_pic)(VideoDecoder *, int);
     int (*ret_pic)(VideoDecoder *, VideoPicture *);
     int (*data_size)(VideoDecoder *, int);
-    int (*empty_pic)(VideoDecoder *, int);
     void (*reset)(VideoDecoder *);
-    FbmBufInfo *(*fbm_info)(VideoDecoder *);
-    VideoPicture *(*fbm_addr)(VideoDecoder *, VideoPicture *, int);
     void (*add_plugin)(void);
     struct ScMemOpsS *(*memops)(void);
 } Cedar;
@@ -273,11 +254,7 @@ static int cedar_load(void)
     *(void **)(&cx.ret_pic) = must_sym(cx.lib, "ReturnPicture");
     /* Optional: lets pump() stop early instead of spinning the VPU. */
     *(void **)(&cx.data_size) = dlsym(cx.lib, "VideoStreamDataSize");
-    /* Used to decide whether a vendor picture can be held for zero-copy. */
-    *(void **)(&cx.empty_pic) = dlsym(cx.lib, "EmptyPictureBufferNum");
     *(void **)(&cx.reset) = dlsym(cx.lib, "ResetVideoDecoder");
-    *(void **)(&cx.fbm_info) = dlsym(cx.lib, "GetVideoFbmBufInfo");
-    *(void **)(&cx.fbm_addr) = dlsym(cx.lib, "SetVideoFbmBufAddress");
     *(void **)(&cx.add_plugin) = must_sym(cx.lib, "AddVDPlugin");
     if (cx.add_plugin) cx.add_plugin();
     void *mlib = dlopen("libMemAdapter.so", RTLD_NOW);
@@ -386,24 +363,6 @@ static int venc_load(void)
     return 0;
 }
 
-static int dt_compat_has_any(const char *const *needles, size_t n)
-{
-    int fd = open("/proc/device-tree/compatible", O_RDONLY);
-    if (fd < 0) return 0;
-    char buf[512];
-    ssize_t r = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (r <= 0) return 0;
-    for (ssize_t i = 0; i < r; i++) {
-        if (buf[i] == '\0') buf[i] = ' ';
-    }
-    buf[r] = '\0';
-    for (size_t i = 0; i < n; i++) {
-        if (strstr(buf, needles[i]) != NULL) return 1;
-    }
-    return 0;
-}
-
 static int enc_probe_4k(void)
 {
     if (venc_load() != 0 || !cx.memops) return 0;
@@ -461,12 +420,8 @@ static int enc_probe_4k(void)
 
 static void ve_detect_caps(void)
 {
-    static const char *const dec_4k_socs[] = {
-        "sun60i", "a733", "sun55i", "a527", "a523", "t527",
-        "sun50i-h616", "sun50i-h618",
-    };
-    if (g_ve_count >= 2 ||
-        dt_compat_has_any(dec_4k_socs, sizeof(dec_4k_socs) / sizeof(dec_4k_socs[0]))) {
+    cedar_dt_default_caps(&g_dec_max_w, &g_dec_max_h, NULL, NULL);
+    if (g_ve_count >= 2) {
         g_dec_max_w = 3840;
         g_dec_max_h = 2160;
     }
@@ -952,17 +907,10 @@ static void out_release(Session *s, int i)
         if (s->queued_bytes >= s->out[i].size) s->queued_bytes -= s->out[i].size;
         if (g_frame_bytes >= s->out[i].size) g_frame_bytes -= s->out[i].size;
     }
-    if (s->out[i].pic) {
-        cx.ret_pic(s->dec, s->out[i].pic);
-        if (s->queued_bytes >= s->out[i].size) s->queued_bytes -= s->out[i].size;
-        if (g_frame_bytes >= s->out[i].size) g_frame_bytes -= s->out[i].size;
-        if (s->held_pics) s->held_pics--;
-    }
     s->out[i].fd = -1;
     s->out[i].map = NULL;
     s->out[i].width = 0;
     s->out[i].height = 0;
-    s->out[i].pic = NULL;
     s->out[i].token = 0;
     s->out[i].born_ns = 0;
     s->out[i].sent = 0;
@@ -977,7 +925,7 @@ static int alloc_slot(Session *s, uint32_t size)
      * stall leaves tens of megabytes pinned until the session ends. */
     uint64_t now = now_ns();
     for (int i = 0; i < MAX_OUT; i++) {
-        if ((s->out[i].fd < 0 && !s->out[i].pic) || s->out[i].leased) continue;
+        if (s->out[i].fd < 0 || s->out[i].leased) continue;
         if (s->out[i].born_ns && now - s->out[i].born_ns > (uint64_t)FRAME_TTL_MS * 1000000ull) {
             if (getenv("CEDAR_VAD_DEBUG"))
                 fprintf(stderr, "cedar-vad: evict token %lld (ttl)\n",
@@ -991,7 +939,7 @@ static int alloc_slot(Session *s, uint32_t size)
         int live = 0, victim = -1;
         int64_t oldest = 0;
         for (int i = 0; i < MAX_OUT; i++) {
-            if ((s->out[i].fd < 0 && !s->out[i].pic) || s->out[i].leased) continue;
+            if (s->out[i].fd < 0 || s->out[i].leased) continue;
             live++;
             if (victim < 0 || s->out[i].token < oldest) { victim = i; oldest = s->out[i].token; }
         }
@@ -1006,7 +954,7 @@ static int alloc_slot(Session *s, uint32_t size)
         int victim = -1;
         int64_t oldest = 0;
         for (int i = 0; i < MAX_OUT; i++) {
-            if ((s->out[i].fd < 0 && !s->out[i].pic) || s->out[i].leased) continue;
+            if (s->out[i].fd < 0 || s->out[i].leased) continue;
             if (victim < 0 || s->out[i].token < oldest) { victim = i; oldest = s->out[i].token; }
         }
         if (victim < 0) break;
@@ -1017,12 +965,12 @@ static int alloc_slot(Session *s, uint32_t size)
     }
     int slot = -1;
     for (int i = 0; i < MAX_OUT; i++) {
-        if (s->out[i].fd < 0 && !s->out[i].pic) { slot = i; break; }
+        if (s->out[i].fd < 0) { slot = i; break; }
     }
     if (slot < 0) {
         int64_t oldest = 0;
         for (int i = 0; i < MAX_OUT; i++) {
-            if ((s->out[i].fd < 0 && !s->out[i].pic) || s->out[i].leased) continue;
+            if (s->out[i].fd < 0 || s->out[i].leased) continue;
             if (slot < 0 || s->out[i].token < oldest) { slot = i; oldest = s->out[i].token; }
         }
         if (slot < 0) return -1;
@@ -1034,59 +982,11 @@ static int alloc_slot(Session *s, uint32_t size)
     return slot;
 }
 
-/* Zero-copy: keep the vendor picture and hand out its own dma-buf later. */
-static int hold_picture(Session *s, VideoPicture *pic)
-{
-    /* Zero-copy: keep the vendor picture and hand out its own dma-buf.  Only
-     * safe while the decoder still has spare buffers for reference frames; the
-     * vendor pool is 9 pictures, so hold at most a few and copy the rest. */
-    /* Off by default: measured 0.6% of frames on a real 1080p stream, and
-     * holding vendor pictures risks stalling the decoder.  Enable to study. */
-    if (!getenv("CEDAR_VAD_ZEROCPY")) return -1;
-    /* Keep a third of the vendor pool for the decoder itself (reference
-     * frames, B-frame window); the rest may be held for zero-copy. */
-    int reserve = getenv("CEDAR_VAD_HOLD") ? atoi(getenv("CEDAR_VAD_HOLD")) :
-                  (s->pool_pics > 0 ? s->pool_pics / 3 : 2);
-    if (reserve < 1) reserve = 1;
-    if ((int)s->held_pics >= reserve) return -1;
-    if (cx.empty_pic && cx.empty_pic(s->dec, 0) <= reserve) return -1;
-    if (pic->nBufFd < 0 || pic->nLineStride <= 0 || pic->nWidth <= 0 || pic->nHeight <= 0)
-        return -1;
-    if (s->held_pics >= HOLD_MAX_PICS) return -1;
-    uint32_t size = (uint32_t)pic->nBufSize;
-    if (size == 0)
-        size = (uint32_t)pic->nLineStride * (uint32_t)((pic->nHeight + 31) & ~31) * 3 / 2;
-    int slot = alloc_slot(s, size);
-    if (slot < 0) return -1;
-    uint32_t uv = (uint32_t)((uintptr_t)pic->pData1 - (uintptr_t)pic->pData0);
-    s->out[slot].token = pic->nPts;
-    s->out[slot].born_ns = now_ns();
-    s->out[slot].fd = -1;
-    s->out[slot].map = NULL;
-    s->out[slot].width = pic->nWidth;
-    s->out[slot].height = pic->nHeight;
-    s->out[slot].pic = pic;
-    s->out[slot].size = size;
-    s->out[slot].stride = (uint32_t)pic->nLineStride;
-    s->out[slot].uv_offset = uv;
-    s->out[slot].sent = 0;
-    s->out[slot].leased = 0;
-    s->queued_bytes += size;
-    g_frame_bytes += size;
-    s->held_pics++;
-    if (s->held_pics > s->peak_held) s->peak_held = s->held_pics;
-    s->zero_copy++;
-    s->pics_out++;
-    return 0;
-}
-
 static int copy_picture(Session *s, VideoPicture *pic);
 
-/* Take ownership of a decoded picture: hold it for zero-copy when the pool
- * allows, otherwise copy it out and give the picture straight back. */
+/* Copy decoded picture out to a pooled dma-buf and return it straight back. */
 static int store_picture(Session *s, VideoPicture *pic)
 {
-    if (hold_picture(s, pic) == 0) return 0;
     int r = copy_picture(s, pic);
     cx.ret_pic(s->dec, pic);
     return r;
@@ -1223,7 +1123,6 @@ static int copy_picture(Session *s, VideoPicture *pic)
     s->out[slot].map = dst;
     s->out[slot].width = w;
     s->out[slot].height = h;
-    s->out[slot].pic = NULL;
     s->out[slot].size = size;
     s->out[slot].stride = (uint32_t)stride;
     s->out[slot].uv_offset = uv_off;
@@ -1236,7 +1135,7 @@ static int copy_picture(Session *s, VideoPicture *pic)
     {
         int live = 0;
         for (int i = 0; i < MAX_OUT; i++)
-            if (s->out[i].fd >= 0 || s->out[i].pic) live++;
+            if (s->out[i].fd >= 0) live++;
         if (live > (int)s->peak_out) s->peak_out = (uint32_t)live;
     }
     s->copy_ns += now_ns() - t0;
@@ -1250,8 +1149,6 @@ static uint64_t now_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
-
-static void free_fbm(Session *s);
 
 /* Tear a session down.  Caller must hold cedar_lock (or have given up on it):
  * this is the only place allowed to call DestroyVideoDecoder. */
@@ -1278,7 +1175,6 @@ static void session_teardown_locked(Session *s)
     }
     s->dec = NULL;
     s->inited = 0;
-    free_fbm(s);
 }
 
 static void session_finish_stats(Session *s)
@@ -1287,11 +1183,11 @@ static void session_finish_stats(Session *s)
         double secs = s->start_ns ? (double)(now_ns() - s->start_ns) / 1e9 : 0.0;
         double fps = secs > 0.0 ? (double)s->aus_in / secs : 0.0;
         fprintf(stderr, "cedar-vad: session %dx%d done: fps=%.1f aus=%u pics=%u delivered=%u "
-                "zerocopy=%u copied=%u direct=%u peak_held=%u peak_out=%u sync=%u/%u evicted=%u errors=%u rebuilt=%u "
+                "copied=%u direct=%u peak_out=%u sync=%u/%u evicted=%u errors=%u rebuilt=%u "
                 "calls=%llu dec_ms=%llu copy_ms=%llu "
                 "(alloc=%llu map=%llu mem=%llu sync=%llu) pool=%u/%u deferred=%u no_pic=%d\n",
                 s->width, s->height, fps, s->aus_in, s->pics_out, s->delivered,
-                s->zero_copy, s->copied, s->direct_copied, s->peak_held, s->peak_out, s->sync_calls,
+                s->copied, s->direct_copied, s->peak_out, s->sync_calls,
                 s->sync_misses, s->evicted, s->copy_errors, s->rebuilt,
                 (unsigned long long)s->dec_calls,
                 (unsigned long long)(s->dec_ns / 1000000),
@@ -1315,7 +1211,7 @@ static void session_finish_stats(Session *s)
         }
     }
     s->aus_in = s->pics_out = s->delivered = s->evicted = s->copy_errors = 0;
-    s->zero_copy = s->copied = s->direct_copied = s->held_pics = s->peak_held = s->peak_out = 0;
+    s->copied = s->direct_copied = s->peak_out = 0;
     s->sync_calls = s->sync_misses = 0;
     s->alloc_ns = s->map_ns = s->mem_ns = s->sync_ns = 0;
     s->pool_hits = s->pool_misses = 0;
@@ -1341,22 +1237,16 @@ static int defer_session(Session *s)
     d->dec = s->dec;
     d->inited = s->inited;
     d->mo = s->mo;
-    d->n_fbm = s->n_fbm;
     memcpy(d->out, s->out, sizeof(d->out));
     memcpy(d->pool, s->pool, sizeof(d->pool));
     d->pool_n = s->pool_n;
-    memcpy(d->fbm_mem, s->fbm_mem, sizeof(d->fbm_mem));
-    memcpy(d->fbm_size, s->fbm_size, sizeof(d->fbm_size));
     d->born_ns = now_ns();
     s->dec = NULL;
     s->inited = 0;
-    s->n_fbm = 0;
     s->pool_n = 0;
-    memset(s->fbm_mem, 0, sizeof(s->fbm_mem));
     for (int i = 0; i < MAX_OUT; i++) {
         s->out[i].fd = -1;
         s->out[i].map = NULL;
-        s->out[i].pic = NULL;
         s->out[i].token = 0;
         s->out[i].size = 0;
         s->out[i].sent = 0;
@@ -1395,12 +1285,9 @@ static void *deferred_thread(void *arg)
             tmp.dec = d->dec;
             tmp.inited = d->inited;
             tmp.mo = d->mo;
-            tmp.n_fbm = d->n_fbm;
             memcpy(tmp.out, d->out, sizeof(tmp.out));
             memcpy(tmp.pool, d->pool, sizeof(tmp.pool));
             tmp.pool_n = d->pool_n;
-            memcpy(tmp.fbm_mem, d->fbm_mem, sizeof(tmp.fbm_mem));
-            memcpy(tmp.fbm_size, d->fbm_size, sizeof(tmp.fbm_size));
             session_teardown_locked(&tmp);
             pthread_mutex_unlock(&cedar_lock);
             fprintf(stderr, "cedar-vad: deferred destroy ok age=%llu ms\n",
@@ -1437,71 +1324,6 @@ static int session_clear(Session *s)
     int rc = defer_session(s);
     session_finish_stats(s);
     return rc;
-}
-
-/* Hand CedarX a pool of application-owned pictures (external FBM).  The vendor
- * picture pool is only 9 entries and ignores nFrameBufferNum, so owning the
- * buffers is what makes zero-copy export possible at all.
- *
- * Empirical recipe (see spike/spike_fbm.c): the VideoPicture must carry the
- * virtual planes AND the physical addresses, and SetVideoFbmBufRelease() must
- * NOT be called - it releases the pool and decoding stops. */
-static void free_fbm(Session *s)
-{
-    for (int i = 0; i < s->n_fbm; i++) {
-        if (s->fbm_mem[i] && s->mo && s->mo->pfree)
-            s->mo->pfree(s->fbm_mem[i], NULL, NULL);
-        s->fbm_mem[i] = NULL;
-    }
-    s->n_fbm = 0;
-}
-
-static int setup_fbm(Session *s, int width, int height)
-{
-    /* Opt-in until the vendor pool can cover a pipelined client (see P1 notes):
-     * CedarX caps external FBM at 9 pictures while a 24-surface client keeps
-     * ~12 frames in flight, so holding pictures stalls the decoder. */
-    if (!getenv("CEDAR_VAD_ZEROCPY")) return -1;
-    if (!cx.fbm_info || !cx.fbm_addr || !s->mo) return -1;
-    FbmBufInfo *fbi = cx.fbm_info(s->dec);
-    if (!fbi || fbi->nBufNum <= 0 || fbi->nBufNum > 16) {
-        fprintf(stderr, "cedar-vad: FBM info unusable (n=%d)\n", fbi ? fbi->nBufNum : -1);
-        return -1;
-    }
-    int w = fbi->nBufWidth > 0 ? fbi->nBufWidth : width;
-    int h = fbi->nBufHeight > 0 ? fbi->nBufHeight : height;
-    int ah = (h + 31) & ~31;
-    int stride = w;
-    uint32_t size = (uint32_t)stride * (uint32_t)ah * 3 / 2 + 4096;
-
-    for (int i = 0; i < fbi->nBufNum; i++) {
-        void *mem = s->mo->palloc((int)size, NULL, NULL);
-        if (!mem) { fprintf(stderr, "cedar-vad: fbm palloc failed\n"); free_fbm(s); return -1; }
-        VideoPicture *p = calloc(1, sizeof(*p));
-        if (!p) { s->mo->pfree(mem, NULL, NULL); free_fbm(s); return -1; }
-        p->pData0 = mem;
-        p->pData1 = (char *)mem + (size_t)stride * ah;
-        p->nBufFd = s->mo->get_fd_by_vir ? s->mo->get_fd_by_vir(mem) : -1;
-        p->nBufSize = (int)size;
-        p->nWidth = w;
-        p->nHeight = h;
-        p->nLineStride = stride;
-        p->phyYBufAddr = (size_addr)s->mo->ve_get_phyaddr(mem);
-        p->phyCBufAddr = (size_addr)s->mo->ve_get_phyaddr(p->pData1);
-        if (!cx.fbm_addr(s->dec, p, 0)) {
-            fprintf(stderr, "cedar-vad: SetVideoFbmBufAddress failed\n");
-            s->mo->pfree(mem, NULL, NULL);
-            free(p);
-            free_fbm(s);
-            return -1;
-        }
-        s->fbm_mem[i] = mem;
-        s->fbm_size[i] = size;
-        s->n_fbm = i + 1;
-    }
-    fprintf(stderr, "cedar-vad: external FBM: %d buffers %dx%d stride=%d size=%u\n",
-            s->n_fbm, w, h, stride, size);
-    return 0;
 }
 
 static int session_init(Session *s, int codec, int width, int height)
@@ -1553,9 +1375,6 @@ static int session_init(Session *s, int codec, int width, int height)
     s->height = height;
     s->inited = 1;
     s->mo = vc.memops;
-    s->pool_pics = cx.empty_pic ? cx.empty_pic(s->dec, 0) : 0;
-    if (s->mo && setup_fbm(s, width, height) != 0)
-        fprintf(stderr, "cedar-vad: external FBM unavailable, using vendor pool\n");
     if (getenv("CEDAR_VAD_DEBUG"))
         fprintf(stderr, "cedar-vad: decoder init codec=%d %dx%d\n", codec, width, height);
     return 0;
@@ -1752,7 +1571,7 @@ static int flush_session(Session *s)
 static int find_out(Session *s, int64_t token, int *idx)
 {
     for (int i = 0; i < MAX_OUT; i++) {
-        if ((s->out[i].fd >= 0 || s->out[i].pic) && s->out[i].token == token) {
+        if (s->out[i].fd >= 0 && s->out[i].token == token) {
             *idx = i; return 0;
         }
     }
@@ -1764,7 +1583,7 @@ static int find_oldest_undelivered(Session *s, int *idx)
     int best = -1;
     int64_t oldest = 0;
     for (int i = 0; i < MAX_OUT; i++) {
-        if ((s->out[i].fd < 0 && !s->out[i].pic) || s->out[i].sent || s->out[i].leased)
+        if (s->out[i].fd < 0 || s->out[i].sent || s->out[i].leased)
             continue;
         if (best < 0 || s->out[i].token < oldest) {
             best = i;
@@ -1780,7 +1599,7 @@ static uint32_t count_undelivered(Session *s)
 {
     uint32_t n = 0;
     for (int i = 0; i < MAX_OUT; i++) {
-        if ((s->out[i].fd >= 0 || s->out[i].pic) && !s->out[i].sent && !s->out[i].leased)
+        if (s->out[i].fd >= 0 && !s->out[i].sent && !s->out[i].leased)
             n++;
     }
     return n;
@@ -1893,31 +1712,6 @@ static void deliver(int fd, Session *s, int64_t token, int flags)
     }
     uint32_t undel = count_undelivered(s);
     uint32_t more = undel > 0 ? undel - 1 : 0;
-    if (s->out[idx].pic) {
-        /* Zero-copy: hand out the vendor picture's own dma-buf and keep the
-         * picture held until the client releases the token. */
-        struct dma_buf_sync zs;
-        memset(&zs, 0, sizeof(zs));
-        zs.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-        ioctl(s->out[idx].pic->nBufFd, DMA_BUF_IOCTL_SYNC, &zs);
-        zs.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-        ioctl(s->out[idx].pic->nBufFd, DMA_BUF_IOCTL_SYNC, &zs);
-        int dfd = dup(s->out[idx].pic->nBufFd);
-        if (dfd < 0) {
-            fprintf(stderr, "cedar-vad: dup(picture fd) failed\n");
-            send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
-            return;
-        }
-        FrameOut tmp = s->out[idx];
-        tmp.fd = dfd;
-        int r = send_reply(fd, CEDAR_REPLY_OK, &tmp, 1, more);
-        close(dfd);
-        if (r < 0) return;
-        s->out[idx].sent = 1;
-        s->out[idx].leased = 1;
-        s->delivered++;
-        return;
-    }
     if ((flags & CEDAR_FLAG_LEASE) && count_leased_copy(s) < MAX_LEASED_COPY) {
         if (send_reply(fd, CEDAR_REPLY_OK, &s->out[idx], 1, more) < 0) return;
         s->out[idx].sent = 1;
@@ -1930,41 +1724,6 @@ static void deliver(int fd, Session *s, int64_t token, int flags)
     pthread_mutex_lock(&cedar_lock);
     out_release(s, idx);
     pthread_mutex_unlock(&cedar_lock);
-}
-
-static int make_payload_memfd(const char *name, const void *data, size_t len)
-{
-    int fd = memfd_create(name, MFD_CLOEXEC);
-    if (fd < 0) return -1;
-    const uint8_t *p = (const uint8_t *)data;
-    size_t off = 0;
-    while (off < len) {
-        ssize_t w = write(fd, p + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR) continue;
-            int e = errno;
-            close(fd);
-            errno = e;
-            return -1;
-        }
-        off += (size_t)w;
-    }
-    return fd;
-}
-
-static int read_fd_exact(int fd, uint8_t *dst, size_t len)
-{
-    size_t off = 0;
-    while (off < len) {
-        ssize_t got = pread(fd, dst + off, len - off, (off_t)off);
-        if (got < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (got == 0) return -1;
-        off += (size_t)got;
-    }
-    return 0;
 }
 
 static int g_sessions; /* live client sessions, protected by cedar_lock */
@@ -2043,12 +1802,7 @@ static void *client_thread(void *arg)
             hr.height = g_dec_max_h;
             hr.reserved[0] = (uint32_t)g_enc_max_w;
             hr.reserved[1] = (uint32_t)g_enc_max_h;
-            struct iovec hiov = { .iov_base = &hr, .iov_len = sizeof(hr) };
-            struct msghdr hmsg;
-            memset(&hmsg, 0, sizeof(hmsg));
-            hmsg.msg_iov = &hiov;
-            hmsg.msg_iovlen = 1;
-            while (sendmsg(fd, &hmsg, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+            (void)cedar_ipc_send(fd, &hr, sizeof(hr), NULL, 0, -1);
 
         } else if (m.op == CEDAR_OP_DECODE) {
             uint8_t *fd_buf = NULL;
@@ -2060,7 +1814,7 @@ static void *client_thread(void *arg)
                     continue;
                 }
                 fd_buf = malloc(m.payload_len);
-                int rrc = fd_buf ? read_fd_exact(in_fd, fd_buf, m.payload_len) : -1;
+                int rrc = fd_buf ? cedar_read_fd_exact(in_fd, fd_buf, m.payload_len) : -1;
                 close(in_fd);
                 in_fd = -1;
                 if (rrc != 0) {
@@ -2169,12 +1923,7 @@ static void *client_thread(void *arg)
                 } else {
                     dr.status = CEDAR_REPLY_EAGAIN;
                 }
-                struct iovec diov = { .iov_base = &dr, .iov_len = sizeof(dr) };
-                struct msghdr dmsg;
-                memset(&dmsg, 0, sizeof(dmsg));
-                dmsg.msg_iov = &diov;
-                dmsg.msg_iovlen = 1;
-                while (sendmsg(fd, &dmsg, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+                (void)cedar_ipc_send(fd, &dr, sizeof(dr), NULL, 0, -1);
                 continue;
             }
             deliver(fd, &s, m.token, m.flags);
@@ -2219,7 +1968,7 @@ static void *client_thread(void *arg)
             if (getenv("CEDAR_VAD_DEBUG")) {
                 int newer = 0;
                 for (int i = 0; i < MAX_OUT; i++)
-                    if ((s.out[i].fd >= 0 || s.out[i].pic) && s.out[i].token > m.token &&
+                    if (s.out[i].fd >= 0 && s.out[i].token > m.token &&
                         s.out[i].token < (1LL << 40)) newer = 1;
                 fprintf(stderr, "cedar-vad: sync token=%lld found=%d newer=%d aus=%u pics=%u data=%d\n",
                         (long long)m.token, find_out(&s, m.token, &idx) == 0, newer,
@@ -2296,25 +2045,12 @@ static void *client_thread(void *arg)
                 er.op = CEDAR_OP_ENC_FRAME;
                 er.status = CEDAR_REPLY_OK;
                 er.size = bs_len;
-                ssize_t sent = -1;
+                int send_rc = -1;
                 if (bs_len > CEDAR_IPC_INLINE_MAX) {
-                    int mfd = make_payload_memfd("cedar-bs", s.enc.bs_buf, bs_len);
+                    int mfd = cedar_make_memfd("cedar-bs", s.enc.bs_buf, bs_len);
                     if (mfd >= 0) {
                         er.reserved[3] = CEDAR_REPLY_PAYLOAD_FD;
-                        struct iovec eiov = { .iov_base = &er, .iov_len = sizeof(er) };
-                        char cbuf[CMSG_SPACE(sizeof(int))];
-                        struct msghdr emsg;
-                        memset(&emsg, 0, sizeof(emsg));
-                        emsg.msg_iov = &eiov;
-                        emsg.msg_iovlen = 1;
-                        emsg.msg_control = cbuf;
-                        emsg.msg_controllen = sizeof(cbuf);
-                        struct cmsghdr *c = CMSG_FIRSTHDR(&emsg);
-                        c->cmsg_level = SOL_SOCKET;
-                        c->cmsg_type = SCM_RIGHTS;
-                        c->cmsg_len = CMSG_LEN(sizeof(int));
-                        memcpy(CMSG_DATA(c), &mfd, sizeof(int));
-                        while ((sent = sendmsg(fd, &emsg, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+                        send_rc = cedar_ipc_send(fd, &er, sizeof(er), NULL, 0, mfd);
                         int se = errno;
                         close(mfd);
                         errno = se;
@@ -2323,17 +2059,9 @@ static void *client_thread(void *arg)
                                 bs_len, errno);
                     }
                 } else {
-                    struct iovec eiov[2] = {
-                        { .iov_base = &er, .iov_len = sizeof(er) },
-                        { .iov_base = s.enc.bs_buf, .iov_len = bs_len },
-                    };
-                    struct msghdr emsg;
-                    memset(&emsg, 0, sizeof(emsg));
-                    emsg.msg_iov = eiov;
-                    emsg.msg_iovlen = 2;
-                    while ((sent = sendmsg(fd, &emsg, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+                    send_rc = cedar_ipc_send(fd, &er, sizeof(er), s.enc.bs_buf, bs_len, -1);
                 }
-                if (sent < 0) {
+                if (send_rc < 0) {
                     fprintf(stderr, "cedar-vad: enc reply send failed (len=%u errno=%d)\n",
                             bs_len, errno);
                     send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);

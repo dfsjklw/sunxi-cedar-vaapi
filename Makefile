@@ -21,12 +21,12 @@ all: $(DAEMON) $(DRIVER)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(DAEMON): daemon/cedar_vad_v2.c common/cedar_ipc.h common/vpu_lock.h | $(BUILD_DIR)
+$(DAEMON): daemon/cedar_vad_v2.c common/cedar_ipc.h common/cedar_util.h common/vpu_lock.h | $(BUILD_DIR)
 	$(CC) -O2 -Wall -Wextra -DTINA_LINUX_SUPPORT=1 \
 		-I$(CEDAR_INC) -Icommon \
 		-o $@ daemon/cedar_vad_v2.c -ldl -lpthread
 
-$(DRIVER): shim/cedar_drv_video.c shim/cedar_encoder.c shim/cedar_h264_ps.h shim/cedar_hevc_ps.h shim/cedar_hevc_ps.c common/cedar_ipc.h common/vpu_lock.h | $(BUILD_DIR)
+$(DRIVER): shim/cedar_drv_video.c shim/cedar_encoder.c shim/cedar_h264_ps.h shim/cedar_hevc_ps.h shim/cedar_hevc_ps.c common/cedar_ipc.h common/cedar_util.h | $(BUILD_DIR)
 	$(CC) -O2 -fPIC -shared -Wno-deprecated-declarations \
 		-I$(CEDAR_INC) -Ishim -Icommon \
 		-o $@ shim/cedar_drv_video.c -lva -lpthread -ldl
