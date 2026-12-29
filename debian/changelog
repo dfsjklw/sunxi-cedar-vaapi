@@ -1,3 +1,53 @@
+sunxi-cedar-vaapi (0.1.10) trixie; urgency=medium
+
+  * Unregister encoder surfaces from cedar-vad on vaDestroySurfaces to avoid
+    stale RegSurf/IOMMU entries during dynamic surface churn, and remove
+    unused DSurface.phy / phy_fd / phy_ok fields.
+  * Deduplicate daemon VPU pump loop (3->1), NV12 blit, DMA_BUF_IOCTL_SYNC,
+    AF_UNIX+HELLO connect (3->1), send_reply, VencH264Param/VencBaseConfig
+    init, monotonic timers, timespec deadlines, and cached dma_heap alloc.
+  * Modularize daemon into cedar_vad.c / cedar_vdec.c / cedar_venc.c and
+    compile shim/cedar_encoder.c & shim/cedar_hevc_ps.c as normal
+    translation units (no #include "*.c"). Enable -Wall -Wextra on driver.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 13:10:00 +0800
+
+sunxi-cedar-vaapi (0.1.9) trixie; urgency=medium
+
+  * Remove dead experimental/legacy code: daemon setup_fbm()/hold_picture()
+    (and always-zero zerocopy/peak_held stats), shim enc_retire_thread,
+    unused vpu_lock.h include in shim, and legacy CEDAR_VA_PARAM_SETS /
+    CEDAR_VA_FULL_AU buffer paths.
+  * Consolidate duplicated memfd, AF_UNIX IPC, and DT capability helpers
+    into common/cedar_util.h.
+  * Silence unused-function warning on hevc_rewrite_slice_rps in make test.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 12:55:00 +0800
+
+sunxi-cedar-vaapi (0.1.8) trixie; urgency=medium
+
+  * Auto-detect decode and encode max resolution in cedar-vad (DT compatible
+    + VE node count for decode, one-time VideoEncInit(3840x2160) probe for
+    encode) and deliver them via CEDAR_OP_HELLO reply (backward compatible).
+  * Report decode and encode max resolution separately in VA-API attributes;
+    add CEDAR_VA_DEC_MAX_WIDTH/HEIGHT and CEDAR_VA_ENC_MAX_WIDTH/HEIGHT
+    overrides on top of CEDAR_VA_MAX_WIDTH/HEIGHT.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 12:50:00 +0800
+
+sunxi-cedar-vaapi (0.1.7) trixie; urgency=medium
+
+  * Pass decode AUs and encoded frames >128 KB via memfd_create + SCM_RIGHTS
+    (CEDAR_FLAG_PAYLOAD_FD / CEDAR_REPLY_PAYLOAD_FD) to avoid Linux
+    AF_UNIX SOCK_SEQPACKET EMSGSIZE failures (~208 KB default wmem_max) on
+    large H.264 Constrained Baseline and 4K frames.
+  * Raise daemon max decode payload limit from 4 MB to 8 MB.
+  * Auto-select VENC_H264Level51 / VENC_H265Level51 when encoding >1080p.
+  * Align ENC_WAIT_MS (3000 ms) with enc_ipc_recv_to (2500 ms) and send
+    CEDAR_REPLY_ERROR on daemon encode reply send failure instead of hanging.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 12:30:00 +0800
+
 sunxi-cedar-vaapi (0.1.6) trixie; urgency=medium
 
   * Auto-detect /dev/cedar_dev* VE device nodes (e.g. separate decoder

@@ -12,6 +12,10 @@ BUILD_DIR := build
 DAEMON    := $(BUILD_DIR)/cedar-vad
 DRIVER    := $(BUILD_DIR)/cedar_drv_video.so
 
+DAEMON_SRCS := daemon/cedar_vad.c daemon/cedar_vdec.c daemon/cedar_venc.c
+DRIVER_SRCS := shim/cedar_drv_video.c shim/cedar_encoder.c shim/cedar_hevc_ps.c
+TEST_SRCS   := tests/test_ps.c shim/cedar_hevc_ps.c
+
 CEDAR_INC ?= /usr/include
 
 .PHONY: all install install-chromium test clean
@@ -21,15 +25,15 @@ all: $(DAEMON) $(DRIVER)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(DAEMON): daemon/cedar_vad_v2.c common/cedar_ipc.h common/vpu_lock.h | $(BUILD_DIR)
+$(DAEMON): $(DAEMON_SRCS) daemon/cedar_vad.h common/cedar_ipc.h common/cedar_util.h common/vpu_lock.h | $(BUILD_DIR)
 	$(CC) -O2 -Wall -Wextra -DTINA_LINUX_SUPPORT=1 \
-		-I$(CEDAR_INC) -Icommon \
-		-o $@ daemon/cedar_vad_v2.c -ldl -lpthread
+		-I$(CEDAR_INC) -Icommon -Idaemon \
+		-o $@ $(DAEMON_SRCS) -ldl -lpthread
 
-$(DRIVER): shim/cedar_drv_video.c shim/cedar_encoder.c shim/cedar_h264_ps.h shim/cedar_hevc_ps.h shim/cedar_hevc_ps.c common/cedar_ipc.h common/vpu_lock.h | $(BUILD_DIR)
-	$(CC) -O2 -fPIC -shared -Wno-deprecated-declarations \
+$(DRIVER): $(DRIVER_SRCS) shim/cedar_encoder.h shim/cedar_h264_ps.h shim/cedar_hevc_ps.h common/cedar_ipc.h common/cedar_util.h | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Wno-deprecated-declarations -fPIC -shared \
 		-I$(CEDAR_INC) -Ishim -Icommon \
-		-o $@ shim/cedar_drv_video.c -lva -lpthread -ldl
+		-o $@ $(DRIVER_SRCS) -lva -lpthread -ldl
 
 install: all
 	install -m755 -D $(DAEMON) $(DESTDIR)$(PREFIX)/bin/cedar-vad
@@ -50,8 +54,8 @@ install: all
 install-chromium:
 	install -m644 -D chromium/sunxi-cedar-vaapi $(DESTDIR)$(CHR_DIR)/sunxi-cedar-vaapi
 
-test: tests/test_ps.c shim/cedar_h264_ps.h shim/cedar_hevc_ps.h shim/cedar_hevc_ps.c | $(BUILD_DIR)
-	$(CC) -O2 -Wall -Wextra -Ishim -o $(BUILD_DIR)/test_ps tests/test_ps.c
+test: $(TEST_SRCS) shim/cedar_h264_ps.h shim/cedar_hevc_ps.h | $(BUILD_DIR)
+	$(CC) -O2 -Wall -Wextra -Ishim -o $(BUILD_DIR)/test_ps $(TEST_SRCS)
 	./$(BUILD_DIR)/test_ps
 
 clean:

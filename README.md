@@ -6,7 +6,11 @@ It bridges standard VA-API clients (**unmodified Chromium, FFmpeg, Moonlight, Su
 
 ![Radxa Cubie A5E Chromium 156 VA-API Demo](docs/a5e_chromium_vaapi_demo.png)
 
-## Architecture (`v0.1.5`)
+> **Looking for lower-overhead / zero-copy performance, or running Allwinner A733?**
+> - **A527 / Radxa Cubie A5E (daemon-less zero-copy):** See branch [`feat/a5e-fbm-zerocopy`](https://github.com/dfsjklw/sunxi-cedar-vaapi/tree/feat/a5e-fbm-zerocopy) (`inproc/`) — a single-`.so`, no-daemon backend using Allwinner's public `bGpuBufValid=1` / `SetVideoFbmBufAddress` API for true **0-copy** linear NV12 DMA-BUF decode (`58/58` H.264 & HEVC zero-copy on A5E), trading off `cedar-vad` process isolation.
+> - **Allwinner A733 (Cubie A7A / CedarC 2.0):** See [`CodeChenL/libva-cedarc`](https://github.com/CodeChenL/libva-cedarc) by Jiali Chen — a pure Rust VA-API backend built specifically for A733 (`VE0` decode / `VE2` encode, `libfbm.so` zero-copy hook).
+
+## Architecture (`v0.1.6`)
 
 ```text
 Standard VA-API Clients (Chromium, FFmpeg, Moonlight, Sunshine)
@@ -45,6 +49,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW co
 ## Community Test Reports
 
 - **Orange Pi 4 Pro (Allwinner A733 / `sun60iw2`)** — Ubuntu 26.04, BSP `6.6.98-sun60iw2`, `libcedarc-dev 1.0.7`: builds cleanly, `make test` passes, FFmpeg VA-API H.264/HEVC decode and H.264/HEVC encode verified (Chromium/mpv untested; no `/dev/dri/renderD128`). See [docs/A733_TEST_REPORT.md](docs/A733_TEST_REPORT.md).
+- For a **dedicated A733 zero-copy backend**, see [`CodeChenL/libva-cedarc`](https://github.com/CodeChenL/libva-cedarc) (Jiali Chen), which targets A733 CedarC 2.0 directly.
 
 
 ## Hardware & ABI Notes

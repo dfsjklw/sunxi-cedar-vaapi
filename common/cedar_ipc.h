@@ -7,10 +7,9 @@
 #define CEDAR_IPC_VERSION 1
 #define CEDAR_IPC_SOCKET "/run/cedar-vad/control.sock"
 #define CEDAR_IPC_SOCKET_USER "/tmp/cedar-vad.sock"
-
-/* Private VA buffer types used by the patched FFmpeg/moonlight VA-API path. */
-#define CEDAR_VA_PARAM_SETS 0x1000u
-#define CEDAR_VA_FULL_AU    0x1001u
+/* Keep inline SOCK_SEQPACKET messages safely below Linux's default 208 KB
+ * net.core.wmem_max limit; larger AUs / encoded frames travel via memfd. */
+#define CEDAR_IPC_INLINE_MAX (128u * 1024u)
 
 /* CedarMsg.flags bits */
 #define CEDAR_FLAG_LEASE      (1 << 0) /* Client sends CEDAR_OP_RELEASE when done with copy-out dma-buf */
@@ -18,9 +17,11 @@
 #define CEDAR_FLAG_NONBLOCK   (1 << 2) /* Do not pump VPU on SYNC; only deliver already-queued frame */
 #define CEDAR_FLAG_DIRECT_CUR (1 << 3) /* Copy freshest ready frame directly into registered m.surface */
 #define CEDAR_FLAG_DIRECT_TOK (1 << 4) /* Copy each ready frame into registered surface matching its token */
+#define CEDAR_FLAG_PAYLOAD_FD (1 << 5) /* Payload of length payload_len is passed via SCM_RIGHTS memfd */
 
 /* CedarReply.reserved[3] bits */
-#define CEDAR_REPLY_DIRECT    (1u << 0) /* Frame written directly into registered client surface (no fd) */
+#define CEDAR_REPLY_DIRECT     (1u << 0) /* Frame written directly into registered client surface (no fd) */
+#define CEDAR_REPLY_PAYLOAD_FD (1u << 1) /* Reply payload of length size is passed via SCM_RIGHTS memfd */
 
 /* CedarMsg.flags bits for CEDAR_OP_ENC_FRAME */
 #define CEDAR_ENC_FLAG_FORCE_IDR (1 << 0)
