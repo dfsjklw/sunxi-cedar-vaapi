@@ -313,6 +313,8 @@ static int g_h265_enc_ok = -1;
 enum { VE_MODE_SHARED = 0, VE_MODE_SPLIT = 1, VE_MODE_FREE = 2 };
 static int g_ve_mode = VE_MODE_SHARED;
 static int g_ve_count = 1;
+static int g_dec_max_w = 1920, g_dec_max_h = 1088;
+static int g_enc_max_w = 1920, g_enc_max_h = 1088;
 static pthread_mutex_t enc_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void ve_op_begin(int tag);
@@ -382,6 +384,98 @@ static int venc_load(void)
 #undef VSYM
     g_venc.loaded = 1;
     return 0;
+}
+
+static int dt_compat_has_any(const char *const *needles, size_t n)
+{
+    int fd = open("/proc/device-tree/compatible", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[512];
+    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (r <= 0) return 0;
+    for (ssize_t i = 0; i < r; i++) {
+        if (buf[i] == '\0') buf[i] = ' ';
+    }
+    buf[r] = '\0';
+    for (size_t i = 0; i < n; i++) {
+        if (strstr(buf, needles[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static int enc_probe_4k(void)
+{
+    if (venc_load() != 0 || !cx.memops) return 0;
+    if (enc_lock_ms(2000) != 0) return 0;
+    int ok = 0;
+    struct ScMemOpsS *mo = cx.memops();
+    if (mo && mo->open) mo->open();
+    VideoEncoder *t = g_venc.create(VENC_CODEC_H264);
+    if (t) {
+        int zero = 0;
+        VencH264Param hp;
+        memset(&hp, 0, sizeof(hp));
+        hp.sProfileLevel.nProfile = VENC_H264ProfileHigh;
+        hp.sProfileLevel.nLevel = VENC_H264Level51;
+        hp.bEntropyCodingCABAC = 1;
+        hp.sQPRange.nMinqp = 20;
+        hp.sQPRange.nMaxqp = 50;
+        hp.nFramerate = 30;
+        hp.nSrcFramerate = 30;
+        hp.nBitrate = 8000000;
+        hp.nMaxKeyInterval = 30;
+        hp.nCodingMode = VENC_FRAME_CODING;
+        hp.sGopParam.bUseGopCtrlEn = 1;
+        hp.sGopParam.eGopMode = AW_NORMALP;
+        hp.sRcParam.eRcMode = AW_CBR;
+        g_venc.set(t, VENC_IndexParamH264Param, &hp);
+        g_venc.set(t, VENC_IndexParamIfilter, &zero);
+        g_venc.set(t, VENC_IndexParamRotation, &zero);
+        g_venc.set(t, VENC_IndexParamFastEnc, &zero);
+        g_venc.set(t, VENC_IndexParamSetPSkip, &zero);
+
+        VencBaseConfig base;
+        memset(&base, 0, sizeof(base));
+        base.memops = mo;
+        base.nInputWidth = 3840;
+        base.nInputHeight = 2160;
+        base.nStride = 3840;
+        base.nDstWidth = 3840;
+        base.nDstHeight = 2160;
+        base.eInputFormat = VENC_PIXEL_YUV420SP;
+        base.bEncH264Nalu = 0;
+        ve_op_begin(15);
+        int rc = g_venc.init(t, &base);
+        ve_op_end();
+        if (rc == 0) {
+            ok = 1;
+            g_venc.uninit(t);
+        }
+        g_venc.destroy(t);
+    }
+    if (mo && mo->close) mo->close();
+    enc_unlock();
+    return ok;
+}
+
+static void ve_detect_caps(void)
+{
+    static const char *const dec_4k_socs[] = {
+        "sun60i", "a733", "sun55i", "a527", "a523", "t527",
+        "sun50i-h616", "sun50i-h618",
+    };
+    if (g_ve_count >= 2 ||
+        dt_compat_has_any(dec_4k_socs, sizeof(dec_4k_socs) / sizeof(dec_4k_socs[0]))) {
+        g_dec_max_w = 3840;
+        g_dec_max_h = 2160;
+    }
+    if (enc_probe_4k()) {
+        g_enc_max_w = 3840;
+        g_enc_max_h = 2160;
+    }
+    fprintf(stderr, "cedar-vad: detected caps dec_max=%dx%d enc_max=%dx%d\n",
+            g_dec_max_w, g_dec_max_h, g_enc_max_w, g_enc_max_h);
 }
 
 static int enc_probe_codec(int codec)
@@ -1939,7 +2033,22 @@ static void *client_thread(void *arg)
             }
             s.admitted = 1;
             s.start_ns = now_ns();
-            send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
+            CedarReply hr;
+            memset(&hr, 0, sizeof(hr));
+            hr.magic = CEDAR_IPC_MAGIC;
+            hr.version = CEDAR_IPC_VERSION;
+            hr.op = CEDAR_OP_HELLO;
+            hr.status = CEDAR_REPLY_OK;
+            hr.width = g_dec_max_w;
+            hr.height = g_dec_max_h;
+            hr.reserved[0] = (uint32_t)g_enc_max_w;
+            hr.reserved[1] = (uint32_t)g_enc_max_h;
+            struct iovec hiov = { .iov_base = &hr, .iov_len = sizeof(hr) };
+            struct msghdr hmsg;
+            memset(&hmsg, 0, sizeof(hmsg));
+            hmsg.msg_iov = &hiov;
+            hmsg.msg_iovlen = 1;
+            while (sendmsg(fd, &hmsg, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
 
         } else if (m.op == CEDAR_OP_DECODE) {
             uint8_t *fd_buf = NULL;
@@ -2271,6 +2380,7 @@ int main(int argc, char **argv)
     const char *sockpath = argc > 1 ? argv[1] : CEDAR_IPC_SOCKET_USER;
     if (cedar_load() < 0) return 1;
     ve_detect_mode();
+    ve_detect_caps();
     signal(SIGPIPE, SIG_IGN);
 
     int lfd = socket(AF_UNIX, SOCK_SEQPACKET, 0);

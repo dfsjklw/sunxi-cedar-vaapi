@@ -610,6 +610,88 @@ static void shim_reset_stream(DState *s)
     s->sync_fail_run = 0;
 }
 
+static int g_caps_probed = 0;
+static int g_dec_max_w = 1920, g_dec_max_h = 1088;
+static int g_enc_max_w = 1920, g_enc_max_h = 1088;
+
+static void apply_hello_caps(const CedarReply *r)
+{
+    if (r->width >= 16 && r->width <= 16384 &&
+        r->height >= 16 && r->height <= 16384) {
+        g_dec_max_w = r->width;
+        g_dec_max_h = r->height;
+    }
+    if (r->reserved[0] >= 16 && r->reserved[0] <= 16384 &&
+        r->reserved[1] >= 16 && r->reserved[1] <= 16384) {
+        g_enc_max_w = (int)r->reserved[0];
+        g_enc_max_h = (int)r->reserved[1];
+    }
+    g_caps_probed = 1;
+}
+
+static void probe_caps_once(void)
+{
+    if (g_caps_probed) return;
+    const char *paths[] = { CEDAR_IPC_SOCKET, CEDAR_IPC_SOCKET_USER };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+        if (fd < 0) continue;
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof(a));
+        a.sun_family = AF_UNIX;
+        snprintf(a.sun_path, sizeof(a.sun_path), "%s", paths[i]);
+        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+            CedarMsg m;
+            memset(&m, 0, sizeof(m));
+            m.magic = CEDAR_IPC_MAGIC;
+            m.version = CEDAR_IPC_VERSION;
+            m.op = CEDAR_OP_HELLO;
+            struct iovec iov = { .iov_base = &m, .iov_len = sizeof(m) };
+            struct msghdr msg;
+            memset(&msg, 0, sizeof(msg));
+            msg.msg_iov = &iov;
+            msg.msg_iovlen = 1;
+            if (sendmsg(fd, &msg, MSG_NOSIGNAL) >= 0) {
+                struct pollfd p = { .fd = fd, .events = POLLIN, .revents = 0 };
+                int pr;
+                do { pr = poll(&p, 1, 1000); } while (pr < 0 && errno == EINTR);
+                if (pr > 0) {
+                    CedarReply r;
+                    memset(&r, 0, sizeof(r));
+                    ssize_t n;
+                    while ((n = recv(fd, &r, sizeof(r), 0)) < 0 && errno == EINTR) {}
+                    if (n >= (ssize_t)sizeof(r) && r.status == CEDAR_REPLY_OK) {
+                        apply_hello_caps(&r);
+                        close(fd);
+                        return;
+                    }
+                }
+            }
+        }
+        close(fd);
+    }
+    /* Fallback when cedar-vad is unreachable: inspect DT compatible. */
+    int dfd = open("/proc/device-tree/compatible", O_RDONLY);
+    if (dfd >= 0) {
+        char buf[512];
+        ssize_t r = read(dfd, buf, sizeof(buf) - 1);
+        close(dfd);
+        if (r > 0) {
+            for (ssize_t i = 0; i < r; i++) if (buf[i] == '\0') buf[i] = ' ';
+            buf[r] = '\0';
+            if (strstr(buf, "sun60i") || strstr(buf, "a733")) {
+                g_dec_max_w = 3840; g_dec_max_h = 2160;
+                g_enc_max_w = 3840; g_enc_max_h = 2160;
+            } else if (strstr(buf, "sun55i") || strstr(buf, "a527") ||
+                       strstr(buf, "a523") || strstr(buf, "t527") ||
+                       strstr(buf, "sun50i-h616") || strstr(buf, "sun50i-h618")) {
+                g_dec_max_w = 3840; g_dec_max_h = 2160;
+            }
+        }
+    }
+    g_caps_probed = 1;
+}
+
 static int ipc_connect(DState *s)
 {
     if (s->sock >= 0) return 0;
@@ -633,6 +715,7 @@ static int ipc_connect(DState *s)
                 int rfd = -1;
                 if (ipc_recv_to(s, &r, &rfd, 1500) == 0) {
                     if (r.status == 0) {
+                        apply_hello_caps(&r);
                         for (int j = 0; j < MAX_SURFACES; j++)
                             s->surfaces[j].registered = 0;
                         return 0;
@@ -759,13 +842,31 @@ static int max_pic_dim(const char *env, int def)
     return (n >= 16 && n <= 16384) ? n : def;
 }
 
+static void get_max_dims(int is_enc, int *out_w, int *out_h)
+{
+    probe_caps_once();
+    int w = is_enc ? g_enc_max_w : g_dec_max_w;
+    int h = is_enc ? g_enc_max_h : g_dec_max_h;
+    w = max_pic_dim("CEDAR_VA_MAX_WIDTH", w);
+    h = max_pic_dim("CEDAR_VA_MAX_HEIGHT", h);
+    if (is_enc) {
+        w = max_pic_dim("CEDAR_VA_ENC_MAX_WIDTH", w);
+        h = max_pic_dim("CEDAR_VA_ENC_MAX_HEIGHT", h);
+    } else {
+        w = max_pic_dim("CEDAR_VA_DEC_MAX_WIDTH", w);
+        h = max_pic_dim("CEDAR_VA_DEC_MAX_HEIGHT", h);
+    }
+    *out_w = w;
+    *out_h = h;
+}
+
 static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint e,
                                  VAConfigAttrib *attrs, int num)
 {
     LOCK();
     (void)ctx; (void)p;
-    int max_w = max_pic_dim("CEDAR_VA_MAX_WIDTH", 1920);
-    int max_h = max_pic_dim("CEDAR_VA_MAX_HEIGHT", 1088);
+    int max_w = 1920, max_h = 1088;
+    get_max_dims(e == VAEntrypointEncSlice, &max_w, &max_h);
     if (dbg()) { for (int i = 0; i < num; i++) fprintf(stderr, "cedar_va: get attr type=0x%x ep=%d\n", attrs[i].type, (int)e); }
     for (int i = 0; i < num; i++) {
         if (e == VAEntrypointEncSlice) {
@@ -2118,7 +2219,10 @@ static VAStatus d_query_surface_attributes(VADriverContextP ctx, VAConfigID conf
                                            VASurfaceAttrib *attrs, unsigned int *num)
 {
     LOCK();
-    (void)ctx; (void)config_id;
+    DState *s = state(ctx);
+    DConfig *c = s ? config(s, config_id) : NULL;
+    int max_w = 1920, max_h = 1088;
+    get_max_dims(c ? c->encode : 0, &max_w, &max_h);
     unsigned int need = 7;
     if (!attrs || *num < need) {
         *num = need;
@@ -2151,11 +2255,11 @@ static VAStatus d_query_surface_attributes(VADriverContextP ctx, VAConfigID conf
     attrs[5].type = VASurfaceAttribMaxWidth;
     attrs[5].flags = VA_SURFACE_ATTRIB_GETTABLE;
     attrs[5].value.type = VAGenericValueTypeInteger;
-    attrs[5].value.value.i = max_pic_dim("CEDAR_VA_MAX_WIDTH", 1920);
+    attrs[5].value.value.i = max_w;
     attrs[6].type = VASurfaceAttribMaxHeight;
     attrs[6].flags = VA_SURFACE_ATTRIB_GETTABLE;
     attrs[6].value.type = VAGenericValueTypeInteger;
-    attrs[6].value.value.i = max_pic_dim("CEDAR_VA_MAX_HEIGHT", 1088);
+    attrs[6].value.value.i = max_h;
     *num = need;
     RET(VA_STATUS_SUCCESS);
 }

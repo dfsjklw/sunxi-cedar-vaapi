@@ -1,3 +1,14 @@
+sunxi-cedar-vaapi (0.1.8) trixie; urgency=medium
+
+  * Auto-detect decode and encode max resolution in cedar-vad (DT compatible
+    + VE node count for decode, one-time VideoEncInit(3840x2160) probe for
+    encode) and deliver them via CEDAR_OP_HELLO reply (backward compatible).
+  * Report decode and encode max resolution separately in VA-API attributes;
+    add CEDAR_VA_DEC_MAX_WIDTH/HEIGHT and CEDAR_VA_ENC_MAX_WIDTH/HEIGHT
+    overrides on top of CEDAR_VA_MAX_WIDTH/HEIGHT.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 12:50:00 +0800
+
 sunxi-cedar-vaapi (0.1.7) trixie; urgency=medium
 
   * Pass decode AUs and encoded frames >128 KB via memfd_create + SCM_RIGHTS
