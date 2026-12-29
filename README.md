@@ -10,22 +10,22 @@ It bridges standard VA-API clients (**unmodified Chromium, FFmpeg, Moonlight, Su
 > - **A527 / Radxa Cubie A5E (daemon-less zero-copy):** See branch [`feat/a5e-fbm-zerocopy`](https://github.com/dfsjklw/sunxi-cedar-vaapi/tree/feat/a5e-fbm-zerocopy) (`inproc/`) — a single-`.so`, no-daemon backend using Allwinner's public `bGpuBufValid=1` / `SetVideoFbmBufAddress` API for true **0-copy** linear NV12 DMA-BUF decode (`58/58` H.264 & HEVC zero-copy on A5E), trading off `cedar-vad` process isolation.
 > - **Allwinner A733 (Cubie A7A / CedarC 2.0):** See [`CodeChenL/libva-cedarc`](https://github.com/CodeChenL/libva-cedarc) by Jiali Chen — a pure Rust VA-API backend built specifically for A733 (`VE0` decode / `VE2` encode, `libfbm.so` zero-copy hook).
 
-## Architecture (`v0.1.6`)
+## Architecture (`v0.1.12`)
 
 ```text
 Standard VA-API Clients (Chromium, FFmpeg, Moonlight, Sunshine)
-        │  VA-API 1.22 (H.264 / HEVC VLD, H.264 EncSlice)
+        │  VA-API 1.22 (H.264 / HEVC Main & Main10 VLD, H.264 EncSlice)
         ▼
 cedar_drv_video.so  (panfrost_drv_video.so symlink — 100% vendor-free!)
   ├─ Decode: H.264 SPS/PPS (+ VUI) & HEVC VPS/SPS/PPS + slice RPS reconstruction
   │          SCM_RIGHTS pre-registered dma-buf direct-write (single copy)
-  │          low-latency IPPP direct surface delivery (avoids pool wraparound)
-  └─ Encode: lightweight IPC proxy (2 MB SOCK_SEQPACKET buffer, no _exit watchdog)
+  │          auto-probed HEVC Main10 (P010) & max dec/enc resolution via HELLO
+  └─ Encode: lightweight IPC proxy (64-byte aligned stride, no _exit watchdog)
         │
-        │  AF_UNIX SOCK_SEQPACKET (dma-buf SCM_RIGHTS)
+        │  AF_UNIX SOCK_SEQPACKET (dma-buf SCM_RIGHTS; memfd for payloads >128 KB)
         ▼
 cedar-vad  (isolated resident daemon, 3s VE watchdog, in-process cedar_lock)
-  ├─ dlopen(libvdecoder.so) -> /dev/cedar_dev (direct-write + dma-heap pool)
+  ├─ dlopen(libvdecoder.so) -> /dev/cedar_dev (direct-write + dma-heap pool + P010 expand)
   └─ dlopen(libvencoder.so) -> /dev/cedar_dev (zero-copy phy + free_phy_by_fd)
 ```
 
@@ -36,9 +36,12 @@ cedar-vad  (isolated resident daemon, 3s VE watchdog, in-process cedar_lock)
 | Chromium 156 (stock Debian) | H.264 720p60 VLD | **Verified** (full color, direct-write `direct=173 copied=0 pool=0/0`, `errors=0`) |
 | Chromium 156 (stock Debian) | HEVC (H.265) 720p30 VLD | **Verified** (full color, `144/144` delivered, `sync=0/0`, `errors=0`) |
 | mpv 0.40.0 | H.264 / HEVC VLD | **Verified** (HEVC `--hwdec=vaapi`: `91/92`, `sync=91/0`; H.264/HEVC `--hwdec=vaapi-copy`: `92/94` & `92/94`, `errors=0`) |
-| FFmpeg 7.1.6 (stock Debian) | H.264 / HEVC Main & Main10 (10-bit) VLD | **Verified** (~2.5× lower user CPU vs SW; Main10 auto-probed to `P010`, `Y8_MAE=0.000`, `errors=0`) |
+| FFmpeg 7.1.6 (stock Debian) | H.264 / HEVC Main & Main10 (10-bit) VLD | **Verified** (~2.5× lower user CPU vs SW; Main10 auto-probed to `P010`: `640×360` `Y8_MAE=0.000`, `UV8_MAE=0.000`; `1280×720` B-frames `18/20`, `errors=0`) |
+| FFmpeg 7.1.6 (stock Debian) | 4K (`3840×2160`) HEVC VLD / H.264 EncSlice | **Verified** (zero-env auto-detected `dec_max=3840x2160 enc_max=3840x2160`) |
+| Large-frame `memfd` IPC (>208 KB) | 1080p Baseline VLD / 25M H.264 EncSlice | **Verified** (`450 KB/frame` decode `29/30`, `errors=0`; `1.81 MB/frame` encode `15/15`) |
+| Non-standard width encode | `800×600`, `1366/1368/1376×768`, `1440×768` H.264 | **Verified** (`64`-byte stride alignment avoids `libvencoder.so` `nStride % 64 == 32` IRQ timeout; `1366×768` `h264_vaapi -b:v 2M`: `10/10`, `4.17×`) |
 | FFmpeg 7.1.6 (stock Debian) | H.264 `h264_vaapi` EncSlice | **Verified** (daemon-hosted: `60/60` 720p + `825` frames 1080p) |
-| IOMMU churn stress test | H.264 720p EncSlice | **Verified** (`200/200` create/encode/unregister/destroy, 0 `dmesg` errors) |
+| IOMMU churn stress test | H.264 720p EncSlice | **Verified** (`200/200` create/encode/unregister/destroy + `100/100` persistent-encoder-context churn, 0 `dmesg` errors) |
 | `va_client_frames` regression | H.264 720p pipe | **Verified** (`90/90` frames byte-identical) |
 | Sunshine / Moonlight-qt | H.264 enc / H.264+HEVC dec | **Verified** |
 | Firefox ESR 153 | H.264 VLD | **Known Limitation** (loads driver with `MOZ_DISABLE_RDD_SANDBOX=1`, but synchronous 1-frame `vaSyncSurface` stalls on CedarX H.264 byte-stream lag and falls back to SW) |
@@ -56,6 +59,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW co
 
 - **Required vendor package**: `libcedarc-dev` (compiled with `-DTINA_LINUX_SUPPORT=1`). Header, symbol, and compilation compatibility are verified against **both** `a527-trixie-test` (`1.0.5`, identical to `a733-trixie`) and official `a527-bullseye` (`1.0.1`).
 - **HEVC Main10 (10-bit) decode**: auto-probed at `cedar-vad` startup using an embedded 64×64 Main10 IDR and exposed as `VAProfileHEVCMain10` (`P010` output) only when supported by the SoC's `libawh265.so` (override with `CEDAR_VA_HEVC_MAIN10=0|1` or `CEDAR_VAD_HEVC_MAIN10=0|1`). On unsupported SoCs it cleanly falls back to software decoding.
+- **Runtime capability overrides**: `CEDAR_VA_DEC_MAX_WIDTH/HEIGHT`, `CEDAR_VA_ENC_MAX_WIDTH/HEIGHT` (on top of `CEDAR_VA_MAX_WIDTH/HEIGHT`), `CEDAR_VA_HEVC_MAIN10=0|1`, `CEDAR_VAD_HEVC_MAIN10=0|1`, and `CEDAR_VAD_VE_MODE=shared|split|free`.
 - **HEVC encoding is not supported** by the A527 hardware/vendor library (`ic 12011`: `H265EncOpen` returns unsupported). `vaQueryConfigEntrypoints` advertises `EncSlice` for H.264 only.
 - **No mainline V4L2 M2M/Stateless driver**: this targets the Radxa/Allwinner BSP kernel exposing `/dev/cedar_dev` and `/dev/dma_heap/system`.
 - **Allwinner `/dev/g2d`**: on Radxa BSP `6.6.98-2-aw2607`, `g2d_sunxi` fails with `mbus clock get failed` / `G2D irq pending flag timeout`, so `cedar-vad` uses a single direct CPU `memcpy` (`1.40 ms` per 1080p NV12 frame).

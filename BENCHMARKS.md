@@ -108,4 +108,34 @@ cedar-vad: session 1280x720 done: fps=37.6 aus=348 pics=173 delivered=173 zeroco
 ### `VLC 3.0.24` (Wayland / Sway)
 - Even with `qtwayland5` installed, VLC reaches `avcodec decoder debug: trying format vaapi` but fails in `vout display` (`gl/gles2/xcb vout display error: parent window not available`) before opening `cedar_drv_video.so` on Sway.
 
+## 6. `v0.1.7` – `v0.1.12`: 4K Auto-Detect, `memfd` Large Frames, Non-Standard Widths & HEVC Main10
+
+### Startup capability auto-detection (`cedar-vad` journal)
+```text
+cedar-vad: detected 1 VE device(s), ve_mode=shared
+cedar-vad: detected caps dec_max=3840x2160 enc_max=3840x2160 hevc_main10=1
+```
+- **4K (`3840×2160`) zero-env**: HEVC Main decode and H.264 encode both work without setting `CEDAR_VA_MAX_WIDTH/HEIGHT`.
+- Split overrides: `CEDAR_VA_DEC_MAX_WIDTH/HEIGHT` and `CEDAR_VA_ENC_MAX_WIDTH/HEIGHT` verified on A5E.
+
+### Large-frame `memfd` IPC (>208 KB default `SOCK_SEQPACKET` limit)
+- Payloads **>128 KB** in both directions travel via `memfd_create` + `SCM_RIGHTS` (`CEDAR_FLAG_PAYLOAD_FD` / `CEDAR_REPLY_PAYLOAD_FD`), with an 8 MB daemon decode limit and `Level 5.1` auto-selected above 1080p.
+- **1080p Constrained Baseline decode** (~450 KB/frame CAVLC IDR): **`29/30`** frames, `errors=0` (previously `0/5` with `Failed to end picture decode issue: 1`).
+- **1080p 25M H.264 encode**: **`15/15`** frames with packets up to **`1.81 MB`** (previously timed out after 2000 ms on replies >208 KB).
+
+### Non-standard width encode (`64`-byte stride alignment)
+- Root cause: Allwinner's `libvencoder.so` hangs with `h264 encoder wait interrupt overtime` whenever **`nStride % 64 == 32`** (e.g. `672`, `800`, `1312`, `1376`, `1440`, and `1366`/`1368` rounded to `1376`).
+- Fixed by aligning VA surface and image stride to 64 bytes (`(width + 63) & ~63`).
+- Direct `libvencoder.so` matrix on A5E: `800×600`, `1366×768`, `1368×768`, `1376×768`, `1440×768`, and `1280×720` all encode **`12/12`** cleanly.
+- `ffmpeg -c:v h264_vaapi -b:v 2M` at **`1366×768`**: **`10/10`** valid H.264 High frames (`speed=4.17x`, `169 KiB`).
+
+### HEVC Main10 (10-bit → `P010`) auto-probed hardware decode
+- `libcedarc 1.0.5` on A527 rejects `PIXEL_FORMAT_P010_UV (22)` (`pixel format incorrect, ePixelFormat=22`), so `cedar-vad` runs an embedded 98-byte `64×64` HEVC Main10 IDR probe at startup, decodes to 8-bit MSB `NV12`, and expands to standard `P010` (`val8 << 8`).
+- `vainfo` exposes `VAProfileHEVCMain10 : VAEntrypointVLD` (no `EncSlice`); `CEDAR_VA_HEVC_MAIN10=0 vainfo` hides it cleanly so unsupported SoCs fall back to software decode.
+- **`640×360` Main10 (`yuv420p10le`, no B-frames)**: **`9/10`** frames decoded (tail frame in reorder window), pixel diff vs SW `ffmpeg` `p010le`: **`Y8_MAE=0.000`, `Y8_MAX=0`, `UV8_MAE=0.000`, `UV8_MAX=0`**.
+- **`1280×720` Main10 (`yuv420p10le`, with B-frames)**: **`18/20`** frames decoded, `0` decode errors.
+
+### Dynamic surface churn (persistent encoder context)
+- **`100/100`** fresh surface allocate / encode / `vaDestroySurfaces` (`enc_unreg_surface`) cycles on a single persistent encoder context; **`0`** IOMMU errors in `dmesg`.
+
 
