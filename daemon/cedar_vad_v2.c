@@ -467,12 +467,13 @@ static int enc_ensure_init_locked(EncSession *e)
 {
     if (e->inited) return 0;
     int zero = 0;
+    int is_4k = (e->w > 1920 || e->h > 1088);
     if (e->codec == VENC_CODEC_H265) {
         VencH265Param hp;
         memset(&hp, 0, sizeof(hp));
         hp.idr_period = e->gop;
         hp.sProfileLevel.nProfile = VENC_H265ProfileMain;
-        hp.sProfileLevel.nLevel = VENC_H265Level41;
+        hp.sProfileLevel.nLevel = is_4k ? VENC_H265Level51 : VENC_H265Level41;
         hp.sQPRange.nMinqp = 20;
         hp.sQPRange.nMaxqp = 50;
         hp.nFramerate = e->fps;
@@ -488,7 +489,7 @@ static int enc_ensure_init_locked(EncSession *e)
         VencH264Param hp;
         memset(&hp, 0, sizeof(hp));
         hp.sProfileLevel.nProfile = VENC_H264ProfileHigh;
-        hp.sProfileLevel.nLevel = VENC_H264Level41;
+        hp.sProfileLevel.nLevel = is_4k ? VENC_H264Level51 : VENC_H264Level41;
         hp.bEntropyCodingCABAC = 1;
         hp.sQPRange.nMinqp = 20;
         hp.sQPRange.nMaxqp = 50;
@@ -1836,6 +1837,41 @@ static void deliver(int fd, Session *s, int64_t token, int flags)
     pthread_mutex_unlock(&cedar_lock);
 }
 
+static int make_payload_memfd(const char *name, const void *data, size_t len)
+{
+    int fd = memfd_create(name, MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return fd;
+}
+
+static int read_fd_exact(int fd, uint8_t *dst, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t got = pread(fd, dst + off, len - off, (off_t)off);
+        if (got < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (got == 0) return -1;
+        off += (size_t)got;
+    }
+    return 0;
+}
+
 static int g_sessions; /* live client sessions, protected by cedar_lock */
 
 #define MAX_SESSIONS 4
@@ -1872,13 +1908,16 @@ static void *client_thread(void *arg)
         if (n <= 0) { if (in_fd >= 0) close(in_fd); break; }
         if ((size_t)n < sizeof(m)) { if (in_fd >= 0) close(in_fd); break; }
         memcpy(&m, rx, sizeof(m));
-        if (m.magic != CEDAR_IPC_MAGIC || m.payload_len > (4u << 20) ||
-            (size_t)n < sizeof(m) + m.payload_len) {
+        if (m.magic != CEDAR_IPC_MAGIC || m.payload_len > (8u << 20) ||
+            (!(m.flags & CEDAR_FLAG_PAYLOAD_FD) &&
+             (size_t)n < sizeof(m) + m.payload_len)) {
             if (in_fd >= 0) close(in_fd);
             break;
         }
         uint8_t *payload = rx + sizeof(m);
-        if (m.op != CEDAR_OP_REG_SURFACE && in_fd >= 0) {
+        int keep_fd = (m.op == CEDAR_OP_REG_SURFACE) ||
+                      (m.op == CEDAR_OP_DECODE && (m.flags & CEDAR_FLAG_PAYLOAD_FD));
+        if (!keep_fd && in_fd >= 0) {
             close(in_fd);
             in_fd = -1;
         }
@@ -1902,12 +1941,33 @@ static void *client_thread(void *arg)
             send_reply(fd, CEDAR_REPLY_OK, NULL, 0, 0);
 
         } else if (m.op == CEDAR_OP_DECODE) {
+            uint8_t *fd_buf = NULL;
+            const uint8_t *au_ptr = payload;
+            if (m.flags & CEDAR_FLAG_PAYLOAD_FD) {
+                if (in_fd < 0 || m.payload_len == 0 || m.payload_len > (8u << 20)) {
+                    if (in_fd >= 0) { close(in_fd); in_fd = -1; }
+                    send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
+                    continue;
+                }
+                fd_buf = malloc(m.payload_len);
+                int rrc = fd_buf ? read_fd_exact(in_fd, fd_buf, m.payload_len) : -1;
+                close(in_fd);
+                in_fd = -1;
+                if (rrc != 0) {
+                    free(fd_buf);
+                    send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
+                    continue;
+                }
+                au_ptr = fd_buf;
+            }
             int ir = session_init(&s, m.codec, m.width, m.height);
             if (ir == -2) {
+                free(fd_buf);
                 send_reply(fd, CEDAR_REPLY_EAGAIN, NULL, 0, 0);
                 continue;
             }
             if (ir < 0) {
+                free(fd_buf);
                 send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
                 continue;
             }
@@ -1920,13 +1980,14 @@ static void *client_thread(void *arg)
                 if (df) {
                     uint32_t n32 = m.payload_len;
                     fwrite(&n32, 4, 1, df);
-                    fwrite(payload, 1, m.payload_len, df);
+                    fwrite(au_ptr, 1, m.payload_len, df);
                     fclose(df);
                 }
             }
             if (cedar_lock_ms(2000) != 0) {
                 /* Another session is wedged inside the vendor library; tell
                  * this client to retry instead of blocking it forever. */
+                free(fd_buf);
                 send_reply(fd, CEDAR_REPLY_EAGAIN, NULL, 0, 0);
                 continue;
             }
@@ -1936,17 +1997,19 @@ static void *client_thread(void *arg)
             int64_t direct_out_tok = 0;
             int fallback_queued = 0;
             RegSurf *direct_dst = direct_cur ? find_reg_surf(&s, m.surface) : NULL;
-            int r = submit_au(&s, payload, m.payload_len, m.token);
+            int r = submit_au(&s, au_ptr, m.payload_len, m.token);
             if (r == 0) {
                 if (s.aus_in == 0) {
                     free(s.first_au);
                     s.first_au = malloc(m.payload_len ? m.payload_len : 1);
                     if (s.first_au) {
-                        memcpy(s.first_au, payload, m.payload_len);
+                        memcpy(s.first_au, au_ptr, m.payload_len);
                         s.first_au_len = m.payload_len;
                         s.first_token = m.token;
                     }
                 }
+                free(fd_buf);
+                fd_buf = NULL;
                 s.aus_in++;
                 s.aus_since_pic++;
                 s.last_token = m.token;
@@ -1961,6 +2024,8 @@ static void *client_thread(void *arg)
                     pump(&s, m.token, MAX_PUMP, PUMP_BUDGET_DECODE_MS);
                 }
             }
+            free(fd_buf);
+            fd_buf = NULL;
             /* Poisoned decoder: AUs keep arriving but CedarX has not produced a
              * picture for a long time (typical after a VPU hiccup / decoder
              * re-init mid-GOP).  Rebuild it instead of hammering it forever. */
@@ -2121,15 +2186,48 @@ static void *client_thread(void *arg)
                 er.op = CEDAR_OP_ENC_FRAME;
                 er.status = CEDAR_REPLY_OK;
                 er.size = bs_len;
-                struct iovec eiov[2] = {
-                    { .iov_base = &er, .iov_len = sizeof(er) },
-                    { .iov_base = s.enc.bs_buf, .iov_len = bs_len },
-                };
-                struct msghdr emsg;
-                memset(&emsg, 0, sizeof(emsg));
-                emsg.msg_iov = eiov;
-                emsg.msg_iovlen = 2;
-                while (sendmsg(fd, &emsg, MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+                ssize_t sent = -1;
+                if (bs_len > CEDAR_IPC_INLINE_MAX) {
+                    int mfd = make_payload_memfd("cedar-bs", s.enc.bs_buf, bs_len);
+                    if (mfd >= 0) {
+                        er.reserved[3] = CEDAR_REPLY_PAYLOAD_FD;
+                        struct iovec eiov = { .iov_base = &er, .iov_len = sizeof(er) };
+                        char cbuf[CMSG_SPACE(sizeof(int))];
+                        struct msghdr emsg;
+                        memset(&emsg, 0, sizeof(emsg));
+                        emsg.msg_iov = &eiov;
+                        emsg.msg_iovlen = 1;
+                        emsg.msg_control = cbuf;
+                        emsg.msg_controllen = sizeof(cbuf);
+                        struct cmsghdr *c = CMSG_FIRSTHDR(&emsg);
+                        c->cmsg_level = SOL_SOCKET;
+                        c->cmsg_type = SCM_RIGHTS;
+                        c->cmsg_len = CMSG_LEN(sizeof(int));
+                        memcpy(CMSG_DATA(c), &mfd, sizeof(int));
+                        while ((sent = sendmsg(fd, &emsg, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+                        int se = errno;
+                        close(mfd);
+                        errno = se;
+                    } else {
+                        fprintf(stderr, "cedar-vad: enc memfd failed (len=%u errno=%d)\n",
+                                bs_len, errno);
+                    }
+                } else {
+                    struct iovec eiov[2] = {
+                        { .iov_base = &er, .iov_len = sizeof(er) },
+                        { .iov_base = s.enc.bs_buf, .iov_len = bs_len },
+                    };
+                    struct msghdr emsg;
+                    memset(&emsg, 0, sizeof(emsg));
+                    emsg.msg_iov = eiov;
+                    emsg.msg_iovlen = 2;
+                    while ((sent = sendmsg(fd, &emsg, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+                }
+                if (sent < 0) {
+                    fprintf(stderr, "cedar-vad: enc reply send failed (len=%u errno=%d)\n",
+                            bs_len, errno);
+                    send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
+                }
             } else {
                 send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);
             }

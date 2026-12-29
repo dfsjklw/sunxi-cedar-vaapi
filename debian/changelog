@@ -1,3 +1,16 @@
+sunxi-cedar-vaapi (0.1.7) trixie; urgency=medium
+
+  * Pass decode AUs and encoded frames >128 KB via memfd_create + SCM_RIGHTS
+    (CEDAR_FLAG_PAYLOAD_FD / CEDAR_REPLY_PAYLOAD_FD) to avoid Linux
+    AF_UNIX SOCK_SEQPACKET EMSGSIZE failures (~208 KB default wmem_max) on
+    large H.264 Constrained Baseline and 4K frames.
+  * Raise daemon max decode payload limit from 4 MB to 8 MB.
+  * Auto-select VENC_H264Level51 / VENC_H265Level51 when encoding >1080p.
+  * Align ENC_WAIT_MS (3000 ms) with enc_ipc_recv_to (2500 ms) and send
+    CEDAR_REPLY_ERROR on daemon encode reply send failure instead of hanging.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 12:30:00 +0800
+
 sunxi-cedar-vaapi (0.1.6) trixie; urgency=medium
 
   * Auto-detect /dev/cedar_dev* VE device nodes (e.g. separate decoder

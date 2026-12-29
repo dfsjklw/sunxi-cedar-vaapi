@@ -60,8 +60,10 @@ static int enc_ipc_send_fd(int sock, CedarMsg *m, const void *payload, size_t le
     return 0;
 }
 
-static int enc_ipc_recv_to(int sock, CedarReply *r, void *payload, size_t cap, int timeout_ms)
+static int enc_ipc_recv_to(int sock, CedarReply *r, void *payload, size_t cap,
+                           int timeout_ms, int *out_fd)
 {
+    if (out_fd) *out_fd = -1;
     if (sock < 0) return -1;
     if (timeout_ms >= 0) {
         struct pollfd p = { .fd = sock, .events = POLLIN, .revents = 0 };
@@ -73,16 +75,30 @@ static int enc_ipc_recv_to(int sock, CedarReply *r, void *payload, size_t cap, i
         { .iov_base = r, .iov_len = sizeof(*r) },
         { .iov_base = payload, .iov_len = cap },
     };
+    char cbuf[CMSG_SPACE(sizeof(int))];
     struct msghdr msg;
     memset(&msg, 0, sizeof(msg));
     msg.msg_iov = iov;
     msg.msg_iovlen = (payload && cap) ? 2 : 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
     ssize_t n;
     while ((n = recvmsg(sock, &msg, 0)) < 0) {
         if (errno == EINTR) continue;
         return -1;
     }
-    if (n < (ssize_t)sizeof(*r)) return -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+            int fd = -1;
+            memcpy(&fd, CMSG_DATA(c), sizeof(int));
+            if (out_fd && *out_fd < 0) *out_fd = fd;
+            else if (fd >= 0) close(fd);
+        }
+    }
+    if (n < (ssize_t)sizeof(*r)) {
+        if (out_fd && *out_fd >= 0) { close(*out_fd); *out_fd = -1; }
+        return -1;
+    }
     return 0;
 }
 
@@ -108,7 +124,7 @@ static int enc_connect(void)
             m.op = CEDAR_OP_HELLO;
             CedarReply r;
             if (enc_ipc_send_fd(fd, &m, NULL, 0, -1) == 0 &&
-                enc_ipc_recv_to(fd, &r, NULL, 0, 1500) == 0 &&
+                enc_ipc_recv_to(fd, &r, NULL, 0, 1500, NULL) == 0 &&
                 r.status == CEDAR_REPLY_OK) {
                 return fd;
             }
@@ -133,7 +149,7 @@ static int enc_supports(int codec)
     m.codec = CEDAR_CODEC_HEVC;
     CedarReply r;
     if (enc_ipc_send_fd(fd, &m, NULL, 0, -1) == 0 &&
-        enc_ipc_recv_to(fd, &r, NULL, 0, 1500) == 0 &&
+        enc_ipc_recv_to(fd, &r, NULL, 0, 1500, NULL) == 0 &&
         r.status == CEDAR_REPLY_OK) {
         g_h265_ok = 1;
     } else {
@@ -161,7 +177,7 @@ static CedarEnc *enc_create(int w, int h, int bitrate, int fps, int gop, int cod
     m.height = h;
     CedarReply r;
     if (enc_ipc_send_fd(fd, &m, NULL, 0, -1) != 0 ||
-        enc_ipc_recv_to(fd, &r, NULL, 0, 2000) != 0 ||
+        enc_ipc_recv_to(fd, &r, NULL, 0, 2000, NULL) != 0 ||
         r.status != CEDAR_REPLY_OK) {
         fprintf(stderr, "cedar_va: encode: daemon ENC_CREATE failed\n");
         close(fd);
@@ -191,7 +207,7 @@ static void enc_destroy(CedarEnc *e)
         m.op = CEDAR_OP_ENC_DESTROY;
         CedarReply r;
         if (enc_ipc_send_fd(e->sock, &m, NULL, 0, -1) == 0)
-            (void)enc_ipc_recv_to(e->sock, &r, NULL, 0, 500);
+            (void)enc_ipc_recv_to(e->sock, &r, NULL, 0, 500, NULL);
         close(e->sock);
         e->sock = -1;
     }
@@ -226,7 +242,7 @@ static int enc_frame(CedarEnc *e, DSurface *sf, DBuffer *coded, int force_idr)
         rm.payload_len = (uint32_t)sizeof(si);
         CedarReply rr;
         if (enc_ipc_send_fd(e->sock, &rm, &si, sizeof(si), sf->fd) != 0 ||
-            enc_ipc_recv_to(e->sock, &rr, NULL, 0, 1500) != 0 ||
+            enc_ipc_recv_to(e->sock, &rr, NULL, 0, 1500, NULL) != 0 ||
             rr.status != CEDAR_REPLY_OK) {
             return -1;
         }
@@ -243,7 +259,7 @@ static int enc_frame(CedarEnc *e, DSurface *sf, DBuffer *coded, int force_idr)
         sm.payload_len = (uint32_t)sizeof(es);
         CedarReply sr;
         if (enc_ipc_send_fd(e->sock, &sm, &es, sizeof(es), -1) == 0)
-            (void)enc_ipc_recv_to(e->sock, &sr, NULL, 0, 1000);
+            (void)enc_ipc_recv_to(e->sock, &sr, NULL, 0, 1000, NULL);
         e->seq_dirty = 0;
     }
 
@@ -259,10 +275,33 @@ static int enc_frame(CedarEnc *e, DSurface *sf, DBuffer *coded, int force_idr)
     m.surface = (int)sf->id;
     m.flags = force_idr ? CEDAR_ENC_FLAG_FORCE_IDR : 0;
     CedarReply r;
+    int rfd = -1;
     if (enc_ipc_send_fd(e->sock, &m, NULL, 0, -1) != 0 ||
-        enc_ipc_recv_to(e->sock, &r, dst, cap, 2500) != 0 ||
+        enc_ipc_recv_to(e->sock, &r, dst, cap, 2500, &rfd) != 0 ||
         r.status != CEDAR_REPLY_OK || r.size == 0 || r.size > cap) {
+        if (rfd >= 0) close(rfd);
         return -1;
+    }
+    if (r.reserved[3] & CEDAR_REPLY_PAYLOAD_FD) {
+        if (rfd < 0) return -1;
+        size_t off = 0;
+        while (off < r.size) {
+            ssize_t got = pread(rfd, dst + off, r.size - off, (off_t)off);
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                close(rfd);
+                return -1;
+            }
+            if (got == 0) {
+                close(rfd);
+                return -1;
+            }
+            off += (size_t)got;
+        }
+        close(rfd);
+        rfd = -1;
+    } else if (rfd >= 0) {
+        close(rfd);
     }
 
     memset(seg, 0, sizeof(*seg));

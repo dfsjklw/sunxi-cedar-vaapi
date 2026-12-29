@@ -317,7 +317,7 @@ static int64_t enc_ms(void)
  * thread must never block forever: the vendor encoder can wedge inside
  * cedardev_ioctl() after a VPU hiccup, and that is what used to show up as
  * "Hang detected! Session failed to terminate in 10 seconds". */
-#define ENC_WAIT_MS 2000
+#define ENC_WAIT_MS 3000
 
 static int encq_wait(DBuffer *coded)
 {
@@ -472,6 +472,26 @@ static int ipc_send(DState *s, CedarMsg *m, const void *payload, size_t len)
         return -1;
     }
     return 0;
+}
+
+static int make_payload_memfd(const char *name, const void *data, size_t len)
+{
+    int fd = memfd_create(name, MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    const uint8_t *p = (const uint8_t *)data;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, p + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            int e = errno;
+            close(fd);
+            errno = e;
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    return fd;
 }
 
 static int ipc_send_fd(DState *s, CedarMsg *m, const void *payload, size_t len, int send_fd)
@@ -1885,7 +1905,25 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
         m.flags = CEDAR_FLAG_LEASE | (sf->exported_early ? CEDAR_FLAG_ANY_READY : 0);
     }
     m.payload_len = (uint32_t)dc->au_len;
-    if (ipc_send(s, &m, dc->au, dc->au_len) < 0) {
+    int send_rc;
+    if (dc->au_len > CEDAR_IPC_INLINE_MAX) {
+        int mfd = make_payload_memfd("cedar-au", dc->au, dc->au_len);
+        if (mfd < 0) {
+            fprintf(stderr, "cedar_va: decode memfd failed (au=%zu errno=%d)\n", dc->au_len, errno);
+            close(s->sock);
+            s->sock = -1;
+            RET(VA_STATUS_ERROR_OPERATION_FAILED);
+        }
+        m.flags |= CEDAR_FLAG_PAYLOAD_FD;
+        send_rc = ipc_send_fd(s, &m, NULL, 0, mfd);
+        int se = errno;
+        close(mfd);
+        errno = se;
+    } else {
+        send_rc = ipc_send(s, &m, dc->au, dc->au_len);
+    }
+    if (send_rc < 0) {
+        fprintf(stderr, "cedar_va: decode send failed (au=%zu errno=%d)\n", dc->au_len, errno);
         close(s->sock);
         s->sock = -1;
         RET(VA_STATUS_ERROR_OPERATION_FAILED);
