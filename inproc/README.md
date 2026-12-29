@@ -22,6 +22,10 @@ LIBVA_DRIVER_NAME=cedar_inproc LIBVA_DRIVERS_PATH="$PWD" vainfo
 
 Optional override:
 - `LIBVA_CEDARC_ZEROCOPY=0` — disable external FBM DMA-BUF zero-copy and fall back to internal buffer copy (`pool`).
+- `CEDAR_VA_MAX_WIDTH` / `CEDAR_VA_MAX_HEIGHT` — override both decode and encode limits.
+- `CEDAR_VA_DEC_MAX_WIDTH` / `CEDAR_VA_DEC_MAX_HEIGHT` & `CEDAR_VA_ENC_MAX_WIDTH` / `CEDAR_VA_ENC_MAX_HEIGHT` — split overrides (default is auto-detected via `common/cedar_util.h` DT + `VideoEncInit(3840x2160)` probe, with `VENC_H264Level51` for `>1080p`).
+
+Synced with `main` (`v0.1.10`): reuses `common/cedar_util.h` and links `../shim/cedar_hevc_ps.c` as a separate translation unit.
 
 ## A5E Verification Results (`1280x720`, `6.6.98-2-aw2607`, `libcedarc-dev 1.0.5`)
 

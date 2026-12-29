@@ -42,7 +42,7 @@
 
 #include "cedar_h264_ps.h"
 #include "cedar_hevc_ps.h"
-#include "cedar_hevc_ps.c"
+#include "cedar_util.h"
 
 #define VPU_LOCK_PATH "/tmp/cedar-vpu.lock"
 #include "vpu_lock.h"
@@ -100,9 +100,10 @@ typedef struct {
 static VdecApi g_vdec;
 static VencApi g_venc;
 static int g_h265_enc_ok = -1;
-static int g_heap_fd = -1;
+static int g_caps_probed = 0;
+static int g_dec_max_w = 1920, g_dec_max_h = 1088;
+static int g_enc_max_w = 1920, g_enc_max_h = 1088;
 static pthread_mutex_t g_lib_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_mutex_t g_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static int load_vdec(void)
 {
@@ -169,31 +170,6 @@ static int load_venc(void)
     g_venc.loaded = 1;
     pthread_mutex_unlock(&g_lib_lock);
     return 0;
-}
-
-static uint64_t now_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static int64_t now_ms(void) { return (int64_t)(now_ns() / 1000000ull); }
-
-static int alloc_dmabuf(uint32_t size)
-{
-    pthread_mutex_lock(&g_heap_lock);
-    if (g_heap_fd < 0)
-        g_heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
-    int h = g_heap_fd;
-    pthread_mutex_unlock(&g_heap_lock);
-    if (h < 0) return -1;
-    struct dma_heap_allocation_data d;
-    memset(&d, 0, sizeof(d));
-    d.len = size;
-    d.fd_flags = O_RDWR | O_CLOEXEC;
-    if (ioctl(h, DMA_HEAP_IOCTL_ALLOC, &d) < 0) return -1;
-    return (int)d.fd;
 }
 
 /* -------------------------------------------------------------------------
@@ -371,7 +347,7 @@ static int pool_acq(DContext *dc, uint32_t size, int *out_fd, uint8_t **out_map)
             return 0;
         }
     }
-    int fd = alloc_dmabuf(size);
+    int fd = cedar_alloc_dmabuf(size);
     if (fd < 0) return -1;
     uint8_t *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) { close(fd); return -1; }
@@ -425,10 +401,7 @@ static int copy_pic_to_mem(VideoPicture *pic, int dst_fd, uint8_t *dst_map,
     if (cw > (int)dst_stride) cw = (int)dst_stride;
     if (s_stride <= 0 || cw <= 0 || ch <= 0) return -1;
 
-    struct dma_buf_sync sy;
-    memset(&sy, 0, sizeof(sy));
-    sy.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-    ioctl(pic->nBufFd, DMA_BUF_IOCTL_SYNC, &sy);
+    cedar_dmabuf_sync(pic->nBufFd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
     size_t yb = (size_t)dst_stride * (size_t)ch;
     size_t uvb = (size_t)dst_stride * (size_t)(ch / 2);
     if (s_stride == (int)dst_stride && yb <= dst_size && dst_uv + uvb <= dst_size) {
@@ -446,13 +419,9 @@ static int copy_pic_to_mem(VideoPicture *pic, int dst_fd, uint8_t *dst_map,
             memcpy(dst_map + o, pic->pData1 + (size_t)r * s_stride, (size_t)cw);
         }
     }
-    sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-    ioctl(pic->nBufFd, DMA_BUF_IOCTL_SYNC, &sy);
-    memset(&sy, 0, sizeof(sy));
-    sy.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
-    ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &sy);
-    sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-    ioctl(dst_fd, DMA_BUF_IOCTL_SYNC, &sy);
+    cedar_dmabuf_sync(pic->nBufFd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+    cedar_dmabuf_sync(dst_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+    cedar_dmabuf_sync(dst_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     return 0;
 }
 
@@ -586,7 +555,7 @@ static int fbm_alloc_if_ready(DContext *dc)
     uint32_t total = uv + uv / 2;
     int count = fi->nBufNum < FBM_MAX ? fi->nBufNum : FBM_MAX;
     for (int k = 0; k < count; k++) {
-        int fd = alloc_dmabuf(total);
+        int fd = cedar_alloc_dmabuf(total);
         if (fd < 0) break;
         uint8_t *m = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (m == MAP_FAILED) { close(fd); break; }
@@ -713,10 +682,10 @@ static void dec_pump(DState *s, DContext *dc, DSurface *cur_sf, int64_t want, in
     int idle = 0, last_data = -1;
     int direct_cur = (cur_sf && cur_sf->exported_early && !dc->has_reordering && ensure_sf_map(cur_sf) == 0);
     VideoPicture *latest = NULL;
-    uint64_t deadline = now_ns() + (uint64_t)budget_ms * 1000000ull;
+    uint64_t deadline = cedar_now_ns() + (uint64_t)budget_ms * 1000000ull;
     int vl = vpu_lock_acquire();
     for (int i = 0; i < max_calls; i++) {
-        if (now_ns() > deadline) break;
+        if (cedar_now_ns() > deadline) break;
         int dr = g_vdec.decode(dc->dec, 0, 0, 0, 0);
         if (dc->fbm_active && !dc->fbm_alloced)
             fbm_alloc_if_ready(dc);
@@ -789,41 +758,110 @@ static void free_sf_phy(DState *s, DSurface *sf)
     sf->phy_ok = 0;
 }
 
-static int enc_ensure_init(DContext *dc)
+static int venc_init_h264(VideoEncoder *enc, struct ScMemOpsS *mo,
+                          int w, int h, int stride, int fps, int bitrate, int gop)
 {
-    if (dc->enc_inited) return 0;
     int zero = 0;
+    /* Level 5.1 covers >1080p resolutions including 1440p/2K and 4K. */
+    int over_1080p = (w > 1920 || h > 1088);
     VencH264Param hp;
     memset(&hp, 0, sizeof(hp));
     hp.sProfileLevel.nProfile = VENC_H264ProfileHigh;
-    hp.sProfileLevel.nLevel = VENC_H264Level41;
+    hp.sProfileLevel.nLevel = over_1080p ? VENC_H264Level51 : VENC_H264Level41;
     hp.bEntropyCodingCABAC = 1;
     hp.sQPRange.nMinqp = 20;
     hp.sQPRange.nMaxqp = 50;
-    hp.nFramerate = dc->enc_fps;
-    hp.nSrcFramerate = dc->enc_fps;
-    hp.nBitrate = dc->enc_bitrate;
-    hp.nMaxKeyInterval = dc->enc_gop;
+    hp.nFramerate = fps;
+    hp.nSrcFramerate = fps;
+    hp.nBitrate = bitrate;
+    hp.nMaxKeyInterval = gop;
     hp.nCodingMode = VENC_FRAME_CODING;
     hp.sGopParam.bUseGopCtrlEn = 1;
     hp.sGopParam.eGopMode = AW_NORMALP;
     hp.sRcParam.eRcMode = AW_CBR;
-    g_venc.set(dc->enc, VENC_IndexParamH264Param, &hp);
-    g_venc.set(dc->enc, VENC_IndexParamIfilter, &zero);
-    g_venc.set(dc->enc, VENC_IndexParamRotation, &zero);
-    g_venc.set(dc->enc, VENC_IndexParamFastEnc, &zero);
-    g_venc.set(dc->enc, VENC_IndexParamSetPSkip, &zero);
+    g_venc.set(enc, VENC_IndexParamH264Param, &hp);
+    g_venc.set(enc, VENC_IndexParamIfilter, &zero);
+    g_venc.set(enc, VENC_IndexParamRotation, &zero);
+    g_venc.set(enc, VENC_IndexParamFastEnc, &zero);
+    g_venc.set(enc, VENC_IndexParamSetPSkip, &zero);
     VencBaseConfig base;
     memset(&base, 0, sizeof(base));
-    base.memops = dc->enc_mo;
-    base.nInputWidth = dc->width;
-    base.nInputHeight = dc->height;
-    base.nStride = dc->enc_stride ? dc->enc_stride : dc->width;
-    base.nDstWidth = dc->width;
-    base.nDstHeight = dc->height;
+    base.memops = mo;
+    base.nInputWidth = w;
+    base.nInputHeight = h;
+    base.nStride = stride ? stride : w;
+    base.nDstWidth = w;
+    base.nDstHeight = h;
     base.eInputFormat = VENC_PIXEL_YUV420SP;
     base.bEncH264Nalu = 0;
-    if (g_venc.init(dc->enc, &base) != 0) return -1;
+    return g_venc.init(enc, &base);
+}
+
+static int enc_probe_4k(void)
+{
+    if (load_venc() != 0 || !g_vdec.memops) return 0;
+    int vl = vpu_lock_acquire();
+    int ok = 0;
+    struct ScMemOpsS *mo = g_vdec.memops();
+    if (mo && mo->open) mo->open();
+    VideoEncoder *t = g_venc.create(VENC_CODEC_H264);
+    if (t) {
+        if (venc_init_h264(t, mo, 3840, 2160, 3840, 30, 8000000, 30) == 0) {
+            ok = 1;
+            g_venc.uninit(t);
+        }
+        g_venc.destroy(t);
+    }
+    if (mo && mo->close) mo->close();
+    vpu_lock_release(vl);
+    return ok;
+}
+
+static void probe_caps_once(void)
+{
+    if (g_caps_probed) return;
+    cedar_dt_default_caps(&g_dec_max_w, &g_dec_max_h, NULL, NULL);
+    if (enc_probe_4k()) {
+        g_enc_max_w = 3840;
+        g_enc_max_h = 2160;
+    }
+    g_caps_probed = 1;
+    fprintf(stderr, "libcedarc-vaapi: detected caps dec_max=%dx%d enc_max=%dx%d\n",
+            g_dec_max_w, g_dec_max_h, g_enc_max_w, g_enc_max_h);
+}
+
+static int max_pic_dim(const char *env, int def)
+{
+    const char *v = getenv(env);
+    if (!v || !*v) return def;
+    int n = atoi(v);
+    return (n >= 16 && n <= 16384) ? n : def;
+}
+
+static void get_max_dims(int is_enc, int *out_w, int *out_h)
+{
+    probe_caps_once();
+    int w = is_enc ? g_enc_max_w : g_dec_max_w;
+    int h = is_enc ? g_enc_max_h : g_dec_max_h;
+    w = max_pic_dim("CEDAR_VA_MAX_WIDTH", w);
+    h = max_pic_dim("CEDAR_VA_MAX_HEIGHT", h);
+    if (is_enc) {
+        w = max_pic_dim("CEDAR_VA_ENC_MAX_WIDTH", w);
+        h = max_pic_dim("CEDAR_VA_ENC_MAX_HEIGHT", h);
+    } else {
+        w = max_pic_dim("CEDAR_VA_DEC_MAX_WIDTH", w);
+        h = max_pic_dim("CEDAR_VA_DEC_MAX_HEIGHT", h);
+    }
+    *out_w = w;
+    *out_h = h;
+}
+
+static int enc_ensure_init(DContext *dc)
+{
+    if (dc->enc_inited) return 0;
+    if (venc_init_h264(dc->enc, dc->enc_mo, dc->width, dc->height,
+                       dc->enc_stride, dc->enc_fps, dc->enc_bitrate, dc->enc_gop) != 0)
+        return -1;
     dc->enc_inited = 1;
     return 0;
 }
@@ -934,6 +972,8 @@ static VAStatus d_query_entrypoints(VADriverContextP ctx, VAProfile prof, VAEntr
 static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint e, VAConfigAttrib *a, int num)
 {
     LOCK(); (void)ctx; (void)p;
+    int max_w = 1920, max_h = 1088;
+    get_max_dims(e == VAEntrypointEncSlice, &max_w, &max_h);
     for (int i = 0; i < num; i++) {
         if (e == VAEntrypointEncSlice) {
             switch (a[i].type) {
@@ -941,8 +981,8 @@ static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint
             case VAConfigAttribRateControl: a[i].value = VA_RC_CBR | VA_RC_VBR; break;
             case VAConfigAttribEncPackedHeaders: a[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
             case VAConfigAttribEncMaxRefFrames: a[i].value = 1; break;
-            case VAConfigAttribMaxPictureWidth: a[i].value = 1920; break;
-            case VAConfigAttribMaxPictureHeight: a[i].value = 1088; break;
+            case VAConfigAttribMaxPictureWidth: a[i].value = (uint32_t)max_w; break;
+            case VAConfigAttribMaxPictureHeight: a[i].value = (uint32_t)max_h; break;
             default: a[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
             }
             continue;
@@ -950,8 +990,8 @@ static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint
         switch (a[i].type) {
         case VAConfigAttribRTFormat: a[i].value = VA_RT_FORMAT_YUV420; break;
         case VAConfigAttribDecSliceMode: a[i].value = VA_DEC_SLICE_MODE_NORMAL; break;
-        case VAConfigAttribMaxPictureWidth: a[i].value = 1920; break;
-        case VAConfigAttribMaxPictureHeight: a[i].value = 1088; break;
+        case VAConfigAttribMaxPictureWidth: a[i].value = (uint32_t)max_w; break;
+        case VAConfigAttribMaxPictureHeight: a[i].value = (uint32_t)max_h; break;
         default: a[i].value = VA_ATTRIB_NOT_SUPPORTED; break;
         }
     }
@@ -1369,24 +1409,22 @@ static VAStatus d_sync_surface(VADriverContextP ctx, VASurfaceID id)
     for (int i = 0; i < MAX_CONTEXTS; i++)
         if (s->contexts[i].used && !s->contexts[i].encode && s->contexts[i].dec_inited) { dc = &s->contexts[i]; break; }
     if (!dc) RET(VA_STATUS_SUCCESS);
-    int64_t deadline = now_ms() + SYNC_TIMEOUT_MS;
+    int64_t deadline = cedar_now_ms() + SYNC_TIMEOUT_MS;
     int idx;
     while ((idx = find_out(dc, sf->token)) < 0) {
         if (sf->ready) RET(VA_STATUS_SUCCESS);
         dec_pump(s, dc, NULL, sf->token, 8, PUMP_BUDGET_SYNC_MS);
         if (sf->ready) RET(VA_STATUS_SUCCESS);
         if ((idx = find_out(dc, sf->token)) >= 0) break;
-        if (now_ms() > deadline) RET(VA_STATUS_ERROR_TIMEDOUT);
+        if (cedar_now_ms() > deadline) RET(VA_STATUS_ERROR_TIMEDOUT);
         UNLOCK(); usleep(2000); LOCK();
         if (!sf->used) RET(VA_STATUS_ERROR_INVALID_SURFACE);
     }
     OutFrame *of = &dc->out[idx];
     if (sf->exported_early && ensure_sf_map(sf) == 0) {
-        struct dma_buf_sync sy = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
-        ioctl(of->fd, DMA_BUF_IOCTL_SYNC, &sy);
+        cedar_dmabuf_sync(of->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
         memcpy(sf->map, of->map, of->size < sf->size ? of->size : sf->size);
-        sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-        ioctl(of->fd, DMA_BUF_IOCTL_SYNC, &sy);
+        cedar_dmabuf_sync(of->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
         pool_put(dc, of->fd, of->map, of->size);
     } else {
         if (sf->map) { munmap(sf->map, sf->size); sf->map = NULL; }
@@ -1416,7 +1454,7 @@ static VAStatus d_export(VADriverContextP ctx, VASurfaceID id, uint32_t mt, uint
         if (r != VA_STATUS_SUCCESS) RET(r);
     }
     if (sf->fd < 0) {
-        sf->fd = alloc_dmabuf(sf->size);
+        sf->fd = cedar_alloc_dmabuf(sf->size);
         if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED);
         if (!sf->token) sf->exported_early = 1;
     }
@@ -1443,7 +1481,11 @@ static VAStatus d_export(VADriverContextP ctx, VASurfaceID id, uint32_t mt, uint
 
 static VAStatus d_query_surface_attributes(VADriverContextP ctx, VAConfigID cid, VASurfaceAttrib *a, unsigned int *num)
 {
-    LOCK(); (void)ctx; (void)cid;
+    LOCK();
+    DState *s = st(ctx);
+    DConfig *c = get_cfg(s, cid);
+    int max_w = 1920, max_h = 1088;
+    get_max_dims(c ? c->encode : 0, &max_w, &max_h);
     if (!a || *num < 7) { *num = 7; RET(a ? VA_STATUS_ERROR_MAX_NUM_EXCEEDED : VA_STATUS_SUCCESS); }
     memset(a, 0, 7 * sizeof(*a));
     a[0] = (VASurfaceAttrib){ VASurfaceAttribPixelFormat, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE, { VAGenericValueTypeInteger, { .i = VA_FOURCC_NV12 } } };
@@ -1451,8 +1493,8 @@ static VAStatus d_query_surface_attributes(VADriverContextP ctx, VAConfigID cid,
     a[2] = (VASurfaceAttrib){ VASurfaceAttribUsageHint, VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE, { VAGenericValueTypeInteger, { .i = VA_SURFACE_ATTRIB_USAGE_HINT_DECODER | VA_SURFACE_ATTRIB_USAGE_HINT_EXPORT } } };
     a[3] = (VASurfaceAttrib){ VASurfaceAttribMinWidth, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = 16 } } };
     a[4] = (VASurfaceAttrib){ VASurfaceAttribMinHeight, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = 16 } } };
-    a[5] = (VASurfaceAttrib){ VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = 1920 } } };
-    a[6] = (VASurfaceAttrib){ VASurfaceAttribMaxHeight, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = 1088 } } };
+    a[5] = (VASurfaceAttrib){ VASurfaceAttribMaxWidth, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = max_w } } };
+    a[6] = (VASurfaceAttrib){ VASurfaceAttribMaxHeight, VA_SURFACE_ATTRIB_GETTABLE, { VAGenericValueTypeInteger, { .i = max_h } } };
     *num = 7;
     RET(VA_STATUS_SUCCESS);
 }
@@ -1491,7 +1533,7 @@ static VAStatus d_derive_image(VADriverContextP ctx, VASurfaceID id, VAImage *im
     LOCK(); DState *s = st(ctx); DSurface *sf = get_sf(s, id);
     if (!sf || !img) RET(VA_STATUS_ERROR_INVALID_SURFACE);
     if (!sf->ready && sf->token) { VAStatus r = d_sync_surface(ctx, id); if (r != VA_STATUS_SUCCESS) RET(r); }
-    if (sf->fd < 0) { sf->fd = alloc_dmabuf(sf->size); if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED); }
+    if (sf->fd < 0) { sf->fd = cedar_alloc_dmabuf(sf->size); if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED); }
     if (ensure_sf_map(sf) != 0) RET(VA_STATUS_ERROR_OPERATION_FAILED);
     int slot = -1;
     for (int i = 0; i < MAX_BUFFERS; i++) if (!s->buffers[i].used) { slot = i; break; }
@@ -1536,14 +1578,12 @@ static VAStatus d_put_image(VADriverContextP ctx, VASurfaceID sid, VAImageID iid
     LOCK(); (void)sx; (void)sy; (void)sw; (void)sh; (void)dx; (void)dy; (void)dw; (void)dh;
     DState *s = st(ctx); DSurface *sf = get_sf(s, sid);
     if (!sf || iid < 1 || iid > MAX_BUFFERS || !s->buffers[iid - 1].used) RET(VA_STATUS_ERROR_INVALID_IMAGE);
-    if (sf->fd < 0) { sf->fd = alloc_dmabuf(sf->size); if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED); }
+    if (sf->fd < 0) { sf->fd = cedar_alloc_dmabuf(sf->size); if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED); }
     if (ensure_sf_map(sf) != 0) RET(VA_STATUS_ERROR_OPERATION_FAILED);
-    struct dma_buf_sync sbuf = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE };
-    ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sbuf);
+    cedar_dmabuf_sync(sf->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
     DBuffer *img = &s->buffers[iid - 1];
     memcpy(sf->map, img->data, img->size < sf->size ? img->size : sf->size);
-    sbuf.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-    ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sbuf);
+    cedar_dmabuf_sync(sf->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     RET(VA_STATUS_SUCCESS);
 }
 
