@@ -714,7 +714,9 @@ static VAStatus d_create_surfaces(VADriverContextP ctx, int width, int height,
         sf->format = format;
         sf->fd = -1;
         sf->enc_reg_sock = -1;
-        sf->stride = (uint32_t)((width + 15) & ~15);
+        /* Align stride to 64 bytes: CedarX libvencoder times out waiting for
+         * IRQ whenever nStride % 64 == 32 (e.g. 800, 1366/1368/1376, 1440). */
+        sf->stride = (uint32_t)((width + 63) & ~63);
         uint32_t ah = (uint32_t)((height + 15) & ~15);
         sf->uv_offset = sf->stride * ah;
         sf->size = sf->uv_offset + sf->stride * ah / 2;
@@ -2025,7 +2027,7 @@ static VAStatus d_create_image(VADriverContextP ctx, VAImageFormat *format, int 
     DState *s = state(ctx);
     if (!s || !format || !image || width <= 0 || height <= 0)
         RET(VA_STATUS_ERROR_INVALID_PARAMETER);
-    int stride = (width + 15) & ~15;
+    int stride = (width + 63) & ~63;
     uint32_t size = (uint32_t)stride * (uint32_t)((height + 15) & ~15) * 3 / 2;
     int slot = -1;
     for (int i = 0; i < MAX_BUFFERS; i++) if (!s->buffers[i].used) { slot = i; break; }
