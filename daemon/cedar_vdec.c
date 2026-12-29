@@ -19,6 +19,7 @@ Cedar cx;
 uint64_t g_frame_bytes;
 uint32_t g_deferred_count;
 uint32_t g_zero_pic_streak;
+int g_hevc_main10;
 
 typedef struct Deferred {
     VideoDecoder *dec;
@@ -268,6 +269,12 @@ static int alloc_slot(Session *s, uint32_t size)
     return slot;
 }
 
+static void nv12_to_p010_row(uint16_t *dst, const uint8_t *src, int n)
+{
+    for (int i = 0; i < n; i++)
+        dst[i] = (uint16_t)((uint16_t)src[i] << 8);
+}
+
 static int nv12_blit_to_dmabuf(Session *s, VideoPicture *pic,
                                int dst_fd, uint8_t *dst_map,
                                int dst_w, int dst_h, uint32_t dst_size,
@@ -277,28 +284,47 @@ static int nv12_blit_to_dmabuf(Session *s, VideoPicture *pic,
     int copy_w = pic->nWidth < dst_w ? pic->nWidth : dst_w;
     int copy_h = pic->nHeight < dst_h ? pic->nHeight : dst_h;
     if (copy_w > src_stride) copy_w = src_stride;
-    if (copy_w > (int)dst_stride) copy_w = (int)dst_stride;
+    uint32_t max_w = s->p010 ? (dst_stride / 2u) : dst_stride;
+    if (copy_w > (int)max_w) copy_w = (int)max_w;
     if (src_stride <= 0 || copy_w <= 0 || copy_h <= 0) {
         s->copy_errors++;
         return -1;
     }
     uint64_t tc = cedar_now_ns();
     cedar_dmabuf_sync(pic->nBufFd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-    size_t y_bytes = (size_t)dst_stride * (size_t)copy_h;
-    size_t uv_bytes = (size_t)dst_stride * (size_t)(copy_h / 2);
-    if (src_stride == (int)dst_stride && y_bytes <= dst_size && dst_uv + uv_bytes <= dst_size) {
-        memcpy(dst_map, pic->pData0, y_bytes);
-        memcpy(dst_map + dst_uv, pic->pData1, uv_bytes);
-    } else {
+    if (s->p010) {
+        size_t row_bytes = (size_t)copy_w * 2u;
         for (int r = 0; r < copy_h; r++) {
             size_t off = (size_t)r * dst_stride;
-            if (off + (size_t)copy_w > dst_size) break;
-            memcpy(dst_map + off, pic->pData0 + (size_t)r * src_stride, (size_t)copy_w);
+            if (off + row_bytes > dst_size) break;
+            nv12_to_p010_row((uint16_t *)(dst_map + off),
+                             (const uint8_t *)pic->pData0 + (size_t)r * src_stride,
+                             copy_w);
         }
         for (int r = 0; r < copy_h / 2; r++) {
             size_t off = (size_t)dst_uv + (size_t)r * dst_stride;
-            if (off + (size_t)copy_w > dst_size) break;
-            memcpy(dst_map + off, pic->pData1 + (size_t)r * src_stride, (size_t)copy_w);
+            if (off + row_bytes > dst_size) break;
+            nv12_to_p010_row((uint16_t *)(dst_map + off),
+                             (const uint8_t *)pic->pData1 + (size_t)r * src_stride,
+                             copy_w);
+        }
+    } else {
+        size_t y_bytes = (size_t)dst_stride * (size_t)copy_h;
+        size_t uv_bytes = (size_t)dst_stride * (size_t)(copy_h / 2);
+        if (src_stride == (int)dst_stride && y_bytes <= dst_size && dst_uv + uv_bytes <= dst_size) {
+            memcpy(dst_map, pic->pData0, y_bytes);
+            memcpy(dst_map + dst_uv, pic->pData1, uv_bytes);
+        } else {
+            for (int r = 0; r < copy_h; r++) {
+                size_t off = (size_t)r * dst_stride;
+                if (off + (size_t)copy_w > dst_size) break;
+                memcpy(dst_map + off, pic->pData0 + (size_t)r * src_stride, (size_t)copy_w);
+            }
+            for (int r = 0; r < copy_h / 2; r++) {
+                size_t off = (size_t)dst_uv + (size_t)r * dst_stride;
+                if (off + (size_t)copy_w > dst_size) break;
+                memcpy(dst_map + off, pic->pData1 + (size_t)r * src_stride, (size_t)copy_w);
+            }
         }
     }
     cedar_dmabuf_sync(pic->nBufFd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
@@ -340,9 +366,18 @@ static int copy_picture(Session *s, VideoPicture *pic)
     uint64_t t0 = cedar_now_ns();
     int stride = pic->nLineStride, w = pic->nWidth, h = pic->nHeight;
     if (stride <= 0 || w <= 0 || h <= 0) { s->copy_errors++; return -1; }
-    uint32_t uv_off = (uint32_t)((uintptr_t)pic->pData1 - (uintptr_t)pic->pData0);
-    if (uv_off < (uint32_t)(stride * h)) uv_off = (uint32_t)(stride * h);
-    uint32_t size = uv_off + (uint32_t)(stride * (h / 2));
+    uint32_t out_stride, uv_off, size;
+    if (s->p010) {
+        out_stride = (uint32_t)((w + 63) & ~63) * 2u;
+        uint32_t ah = (uint32_t)((h + 15) & ~15);
+        uv_off = out_stride * ah;
+        size = uv_off + out_stride * (ah / 2);
+    } else {
+        out_stride = (uint32_t)stride;
+        uv_off = (uint32_t)((uintptr_t)pic->pData1 - (uintptr_t)pic->pData0);
+        if (uv_off < (uint32_t)(stride * h)) uv_off = (uint32_t)(stride * h);
+        size = uv_off + (uint32_t)(stride * (h / 2));
+    }
 
     uint64_t ta = cedar_now_ns();
     int fd = -1;
@@ -355,7 +390,7 @@ static int copy_picture(Session *s, VideoPicture *pic)
     }
     s->alloc_ns += cedar_now_ns() - ta;
 
-    if (nv12_blit_to_dmabuf(s, pic, fd, dst, w, h, size, (uint32_t)stride, uv_off) != 0) {
+    if (nv12_blit_to_dmabuf(s, pic, fd, dst, w, h, size, out_stride, uv_off) != 0) {
         pool_recycle(s, fd, dst, size);
         return -1;
     }
@@ -368,7 +403,7 @@ static int copy_picture(Session *s, VideoPicture *pic)
     s->out[slot] = (FrameOut){
         .token = pic->nPts, .born_ns = cedar_now_ns(), .fd = fd, .map = dst,
         .width = w, .height = h, .size = size,
-        .stride = (uint32_t)stride, .uv_offset = uv_off,
+        .stride = out_stride, .uv_offset = uv_off,
     };
     s->queued_bytes += size;
     g_frame_bytes += size;
@@ -551,10 +586,88 @@ int session_clear(Session *s)
     return rc;
 }
 
-int session_init(Session *s, int codec, int width, int height)
+int cedar_probe_hevc_main10(void)
+{
+    const char *env = getenv("CEDAR_VAD_HEVC_MAIN10");
+    if (env && strcmp(env, "0") == 0) return 0;
+    if (env && strcmp(env, "1") == 0) return 1;
+    if (!cx.create || !cx.init || !cx.decode || !cx.req_sb ||
+        !cx.submit || !cx.req_pic || !cx.ret_pic || !cx.destroy || !cx.memops)
+        return 0;
+
+    static const uint8_t probe_idr[] = {
+        0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20,
+        0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00,
+        0x1e, 0x92, 0x80, 0x90, 0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x02,
+        0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+        0x00, 0x1e, 0xa0, 0x20, 0x81, 0x04, 0xd9, 0x64, 0xa9, 0x24, 0xca, 0xf0,
+        0x16, 0x80, 0x80, 0x00, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x0c, 0x84,
+        0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40, 0x00,
+        0x00, 0x01, 0x28, 0x01, 0xaf, 0x1d, 0x80, 0xf7, 0x01, 0x5b, 0xd6, 0xbe,
+        0xcc, 0xf0,
+        0x00, 0x00, 0x00, 0x01,
+    };
+
+    if (cedar_lock_ms(2000) != 0) return 0;
+    VideoStreamInfo si;
+    VConfig vc;
+    memset(&si, 0, sizeof(si));
+    memset(&vc, 0, sizeof(vc));
+    si.eCodecFormat = VIDEO_CODEC_FORMAT_H265;
+    si.nWidth = 64;
+    si.nHeight = 64;
+    si.nFrameRate = 25;
+
+    vc.eOutputPixelFormat = PIXEL_FORMAT_NV12;
+    vc.nFrameBufferNum = 8;
+    vc.nDecodeSmoothFrameBufferNum = 4;
+    vc.eCtlAfbcMode = DISABLE_AFBC_ALL_SIZE;
+    vc.bSupportPallocBufBeforeDecode = 1;
+    vc.memops = cx.memops();
+
+    ve_op_begin(16);
+    VideoDecoder *dec = cx.create();
+    int got = 0;
+    if (dec && cx.init(dec, &si, &vc) == 0) {
+        char *b0 = NULL, *b1 = NULL;
+        int s0 = 0, s1 = 0;
+        int len = (int)sizeof(probe_idr);
+        if (cx.req_sb(dec, len, &b0, &s0, &b1, &s1, 0) == 0 && b0 && s0 >= len) {
+            memcpy(b0, probe_idr, (size_t)len);
+            VideoStreamDataInfo di;
+            memset(&di, 0, sizeof(di));
+            di.pData = b0;
+            di.nLength = len;
+            di.bIsFirstPart = 1;
+            di.bIsLastPart = 1;
+            di.bValid = 1;
+            di.nPts = 1;
+            if (cx.submit(dec, &di, 0) == 0) {
+                for (int i = 0; i < 80; i++) {
+                    int dr = cx.decode(dec, 1, 0, 0, 0);
+                    VideoPicture *pic;
+                    while ((pic = cx.req_pic(dec, 0)) != NULL) {
+                        if (pic->nBufFd >= 0 && pic->pData0 && pic->pData1)
+                            got++;
+                        cx.ret_pic(dec, pic);
+                    }
+                    if (got > 0 || dr < 0 || dr == VDECODE_RESULT_NO_BITSTREAM)
+                        break;
+                }
+            }
+        }
+    }
+    if (dec) cx.destroy(dec);
+    ve_op_end();
+    pthread_mutex_unlock(&cedar_lock);
+    return got > 0 ? 1 : 0;
+}
+
+int session_init(Session *s, int codec, int width, int height, int p010)
 {
     if (s->inited && s->flushed) session_clear(s);
-    if (s->inited && s->codec == codec && s->width == width && s->height == height)
+    if (s->inited && s->codec == codec && s->width == width &&
+        s->height == height && s->p010 == p010)
         return 0;
     if (s->inited && session_clear(s) != 0)
         return -2;
@@ -592,6 +705,7 @@ int session_init(Session *s, int codec, int width, int height)
     s->codec = codec;
     s->width = width;
     s->height = height;
+    s->p010 = p010;
     s->inited = 1;
     s->mo = vc.memops;
     if (getenv("CEDAR_VAD_DEBUG"))

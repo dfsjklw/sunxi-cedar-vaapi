@@ -178,8 +178,9 @@ void ve_detect_caps(void)
         g_enc_max_w = 3840;
         g_enc_max_h = 2160;
     }
-    fprintf(stderr, "cedar-vad: detected caps dec_max=%dx%d enc_max=%dx%d\n",
-            g_dec_max_w, g_dec_max_h, g_enc_max_w, g_enc_max_h);
+    g_hevc_main10 = cedar_probe_hevc_main10();
+    fprintf(stderr, "cedar-vad: detected caps dec_max=%dx%d enc_max=%dx%d hevc_main10=%d\n",
+            g_dec_max_w, g_dec_max_h, g_enc_max_w, g_enc_max_h, g_hevc_main10);
 }
 
 int enc_probe_codec(int codec)

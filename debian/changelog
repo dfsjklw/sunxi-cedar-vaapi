@@ -1,3 +1,14 @@
+sunxi-cedar-vaapi (0.1.12) trixie; urgency=medium
+
+  * Auto-probe HEVC Main10 (10-bit) decode support at cedar-vad startup using
+    an embedded 64x64 Main10 IDR and advertise CEDAR_CAP_HEVC_MAIN10 in HELLO.
+  * Expose VAProfileHEVCMain10 (VLD only, P010 output) via a single unified
+    cedar_surface_layout() helper and expand CedarX 8-bit MSB NV12 output to
+    P010 in cedar-vad. Add CEDAR_VA_HEVC_MAIN10 / CEDAR_VAD_HEVC_MAIN10
+    overrides; unsupported SoCs cleanly fall back to software decode.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 17:45:00 +0800
+
 sunxi-cedar-vaapi (0.1.11) trixie; urgency=medium
 
   * Align VA surface and image stride to 64 bytes ((width + 63) & ~63) to

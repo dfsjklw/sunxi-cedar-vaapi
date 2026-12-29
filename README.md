@@ -36,7 +36,7 @@ cedar-vad  (isolated resident daemon, 3s VE watchdog, in-process cedar_lock)
 | Chromium 156 (stock Debian) | H.264 720p60 VLD | **Verified** (full color, direct-write `direct=173 copied=0 pool=0/0`, `errors=0`) |
 | Chromium 156 (stock Debian) | HEVC (H.265) 720p30 VLD | **Verified** (full color, `144/144` delivered, `sync=0/0`, `errors=0`) |
 | mpv 0.40.0 | H.264 / HEVC VLD | **Verified** (HEVC `--hwdec=vaapi`: `91/92`, `sync=91/0`; H.264/HEVC `--hwdec=vaapi-copy`: `92/94` & `92/94`, `errors=0`) |
-| FFmpeg 7.1.6 (stock Debian) | H.264 / HEVC VLD | **Verified** (~2.5× lower user CPU vs SW, `errors=0`) |
+| FFmpeg 7.1.6 (stock Debian) | H.264 / HEVC Main & Main10 (10-bit) VLD | **Verified** (~2.5× lower user CPU vs SW; Main10 auto-probed to `P010`, `Y8_MAE=0.000`, `errors=0`) |
 | FFmpeg 7.1.6 (stock Debian) | H.264 `h264_vaapi` EncSlice | **Verified** (daemon-hosted: `60/60` 720p + `825` frames 1080p) |
 | IOMMU churn stress test | H.264 720p EncSlice | **Verified** (`200/200` create/encode/unregister/destroy, 0 `dmesg` errors) |
 | `va_client_frames` regression | H.264 720p pipe | **Verified** (`90/90` frames byte-identical) |
@@ -55,6 +55,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) for detailed real-device logs and SW vs HW co
 ## Hardware & ABI Notes
 
 - **Required vendor package**: `libcedarc-dev` (compiled with `-DTINA_LINUX_SUPPORT=1`). Header, symbol, and compilation compatibility are verified against **both** `a527-trixie-test` (`1.0.5`, identical to `a733-trixie`) and official `a527-bullseye` (`1.0.1`).
+- **HEVC Main10 (10-bit) decode**: auto-probed at `cedar-vad` startup using an embedded 64×64 Main10 IDR and exposed as `VAProfileHEVCMain10` (`P010` output) only when supported by the SoC's `libawh265.so` (override with `CEDAR_VA_HEVC_MAIN10=0|1` or `CEDAR_VAD_HEVC_MAIN10=0|1`). On unsupported SoCs it cleanly falls back to software decoding.
 - **HEVC encoding is not supported** by the A527 hardware/vendor library (`ic 12011`: `H265EncOpen` returns unsupported). `vaQueryConfigEntrypoints` advertises `EncSlice` for H.264 only.
 - **No mainline V4L2 M2M/Stateless driver**: this targets the Radxa/Allwinner BSP kernel exposing `/dev/cedar_dev` and `/dev/dma_heap/system`.
 - **Allwinner `/dev/g2d`**: on Radxa BSP `6.6.98-2-aw2607`, `g2d_sunxi` fails with `mbus clock get failed` / `G2D irq pending flag timeout`, so `cedar-vad` uses a single direct CPU `memcpy` (`1.40 ms` per 1080p NV12 frame).

@@ -18,10 +18,12 @@
 #define CEDAR_FLAG_DIRECT_CUR (1 << 3) /* Copy freshest ready frame directly into registered m.surface */
 #define CEDAR_FLAG_DIRECT_TOK (1 << 4) /* Copy each ready frame into registered surface matching its token */
 #define CEDAR_FLAG_PAYLOAD_FD (1 << 5) /* Payload of length payload_len is passed via SCM_RIGHTS memfd */
+#define CEDAR_FLAG_P010       (1 << 6) /* Decode output format is P010 instead of NV12 */
 
 /* CedarReply.reserved[3] bits */
 #define CEDAR_REPLY_DIRECT     (1u << 0) /* Frame written directly into registered client surface (no fd) */
 #define CEDAR_REPLY_PAYLOAD_FD (1u << 1) /* Reply payload of length size is passed via SCM_RIGHTS memfd */
+#define CEDAR_CAP_HEVC_MAIN10  (1u << 2) /* HELLO capability: HEVC Main10 decode probe passed */
 
 /* CedarMsg.flags bits for CEDAR_OP_ENC_FRAME */
 #define CEDAR_ENC_FLAG_FORCE_IDR (1 << 0)

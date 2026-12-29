@@ -103,6 +103,7 @@ typedef struct {
     int codec;
     int width;
     int height;
+    int p010;
     int inited;
     int flushed;
     int admitted;
@@ -195,6 +196,7 @@ extern int g_dec_max_w;
 extern int g_dec_max_h;
 extern int g_enc_max_w;
 extern int g_enc_max_h;
+extern int g_hevc_main10;
 
 /* cedar_vad.c */
 void *must_sym(void *lib, const char *name);
@@ -216,6 +218,7 @@ int enc_session_frame_locked(Session *s, RegSurf *sf, int force_idr, uint32_t *o
 
 /* cedar_vdec.c */
 int cedar_load(void);
+int cedar_probe_hevc_main10(void);
 void pool_clear(Session *s);
 RegSurf *find_reg_surf(Session *s, int32_t surface_id);
 void reg_free_phy(Session *s, RegSurf *sf);
@@ -229,7 +232,7 @@ void session_teardown_locked(Session *s);
 void session_finish_stats(Session *s);
 void *deferred_thread(void *arg);
 int session_clear(Session *s);
-int session_init(Session *s, int codec, int width, int height);
+int session_init(Session *s, int codec, int width, int height, int p010);
 int pump_loop(Session *s, int mode, int64_t want, RegSurf *dst,
               int64_t *out_tok, int *fallback_queued,
               int max_calls, int budget_ms);

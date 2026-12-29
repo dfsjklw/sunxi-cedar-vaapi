@@ -134,7 +134,8 @@ static void handle_decode(int fd, Session *s, const CedarMsg *m,
         }
         au_ptr = fd_buf;
     }
-    int ir = session_init(s, m->codec, m->width, m->height);
+    int ir = session_init(s, m->codec, m->width, m->height,
+                          (m->flags & CEDAR_FLAG_P010) != 0);
     if (ir == -2) { free(fd_buf); send_reply(fd, CEDAR_REPLY_EAGAIN, NULL, 0, 0); return; }
     if (ir < 0)   { free(fd_buf); send_reply(fd, CEDAR_REPLY_ERROR, NULL, 0, 0);  return; }
 
@@ -370,6 +371,7 @@ static void *client_thread(void *arg)
             hr.height = g_dec_max_h;
             hr.reserved[0] = (uint32_t)g_enc_max_w;
             hr.reserved[1] = (uint32_t)g_enc_max_h;
+            if (g_hevc_main10) hr.reserved[3] |= CEDAR_CAP_HEVC_MAIN10;
             (void)cedar_ipc_send(fd, &hr, sizeof(hr), NULL, 0, -1);
         } else if (m.op == CEDAR_OP_DECODE) {
             handle_decode(fd, &s, &m, payload, &in_fd);

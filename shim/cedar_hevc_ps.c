@@ -36,7 +36,6 @@
 
 #include "cedar_h264_ps.h"
 #include "cedar_hevc_ps.h"
-#include "cedar_hevc_ps.h"
 #include <string.h>
 #include <stdlib.h>
 

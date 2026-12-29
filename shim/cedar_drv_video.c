@@ -422,6 +422,35 @@ static void shim_reset_stream(DState *s)
 static int g_caps_probed = 0;
 static int g_dec_max_w = 1920, g_dec_max_h = 1088;
 static int g_enc_max_w = 1920, g_enc_max_h = 1088;
+static int g_hevc_main10 = 0;
+
+#ifndef VA_FOURCC_P010
+#define VA_FOURCC_P010 0x30313050u
+#endif
+
+static inline int is_p010_rt(int rt_fmt)
+{
+    return rt_fmt == VA_RT_FORMAT_YUV420_10;
+}
+
+static void cedar_surface_layout(int width, int height, int is_p010,
+                                 uint32_t *stride, uint32_t *uv_offset,
+                                 uint32_t *size, uint32_t *fourcc,
+                                 uint32_t *bpp_bits)
+{
+    /* Align stride to 64 bytes: CedarX libvencoder times out waiting for
+     * IRQ whenever nStride % 64 == 32 (e.g. 800, 1366/1368/1376, 1440). */
+    uint32_t bpp = is_p010 ? 2u : 1u;
+    uint32_t st = (uint32_t)((width + 63) & ~63) * bpp;
+    uint32_t ah = (uint32_t)((height + 15) & ~15);
+    uint32_t uv = st * ah;
+    uint32_t sz = uv + st * (ah / 2);
+    if (stride) *stride = st;
+    if (uv_offset) *uv_offset = uv;
+    if (size) *size = sz;
+    if (fourcc) *fourcc = is_p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
+    if (bpp_bits) *bpp_bits = is_p010 ? 24u : 12u;
+}
 
 static void apply_hello_caps(const CedarReply *r)
 {
@@ -435,6 +464,7 @@ static void apply_hello_caps(const CedarReply *r)
         g_enc_max_w = (int)r->reserved[0];
         g_enc_max_h = (int)r->reserved[1];
     }
+    g_hevc_main10 = (r->reserved[3] & CEDAR_CAP_HEVC_MAIN10) != 0;
     g_caps_probed = 1;
 }
 
@@ -525,18 +555,28 @@ static VAStatus d_terminate(VADriverContextP ctx)
     RET(VA_STATUS_SUCCESS);
 }
 
+static int hevc_main10_enabled(void)
+{
+    probe_caps_once();
+    const char *env = getenv("CEDAR_VA_HEVC_MAIN10");
+    if (env && strcmp(env, "0") == 0) return 0;
+    if (env && strcmp(env, "1") == 0) return 1;
+    return g_hevc_main10;
+}
+
 static VAStatus d_query_profiles(VADriverContextP ctx, VAProfile *list, int *n)
 {
     LOCK();
     if (dbg()) fprintf(stderr, "cedar_va: query profiles\n");
     (void)ctx;
-    static const VAProfile profiles[] = {
+    VAProfile profiles[5] = {
         VAProfileH264ConstrainedBaseline,
         VAProfileH264Main,
         VAProfileH264High,
         VAProfileHEVCMain,
+        VAProfileHEVCMain10,
     };
-    int count = (int)(sizeof(profiles) / sizeof(profiles[0]));
+    int count = hevc_main10_enabled() ? 5 : 4;
     /* VA-API: *n is an output count; the caller allocates
      * vaMaxNumProfiles() (8 here) and ignores the input.  GStreamer's va
      * plugin passes *n = 0, so the old "clamp to *n" logic made it see zero
@@ -553,6 +593,15 @@ static VAStatus d_query_entrypoints(VADriverContextP ctx, VAProfile profile,
 {
     LOCK();
     (void)ctx;
+    if (profile == VAProfileHEVCMain10) {
+        if (!hevc_main10_enabled()) {
+            *n = 0;
+            RET(VA_STATUS_SUCCESS);
+        }
+        if (list) list[0] = VAEntrypointVLD;
+        *n = 1;
+        RET(VA_STATUS_SUCCESS);
+    }
     if (profile != VAProfileH264ConstrainedBaseline && profile != VAProfileH264Main &&
         profile != VAProfileH264High && profile != VAProfileHEVCMain) {
         *n = 0;
@@ -621,7 +670,10 @@ static VAStatus d_get_attributes(VADriverContextP ctx, VAProfile p, VAEntrypoint
             continue;
         }
         switch (attrs[i].type) {
-        case VAConfigAttribRTFormat: attrs[i].value = VA_RT_FORMAT_YUV420; break;
+        case VAConfigAttribRTFormat:
+            attrs[i].value = (p == VAProfileHEVCMain10) ? VA_RT_FORMAT_YUV420_10
+                                                        : VA_RT_FORMAT_YUV420;
+            break;
         case VAConfigAttribDecSliceMode: attrs[i].value = VA_DEC_SLICE_MODE_NORMAL; break;
         case VAConfigAttribMaxPictureWidth: attrs[i].value = (uint32_t)max_w; break;
         case VAConfigAttribMaxPictureHeight: attrs[i].value = (uint32_t)max_h; break;
@@ -640,8 +692,13 @@ static VAStatus d_create_config(VADriverContextP ctx, VAProfile profile,
     (void)attrs; (void)num;
     DState *s = state(ctx);
     if (!s) RET(VA_STATUS_ERROR_INVALID_CONTEXT);
-    int codec = (profile == VAProfileHEVCMain) ? CEDAR_CODEC_HEVC : CEDAR_CODEC_H264;
     int is_encode = (entrypoint == VAEntrypointEncSlice);
+    if (profile == VAProfileHEVCMain10) {
+        if (!hevc_main10_enabled()) RET(VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+        if (is_encode) RET(VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT);
+    }
+    int codec = (profile == VAProfileHEVCMain || profile == VAProfileHEVCMain10)
+                    ? CEDAR_CODEC_HEVC : CEDAR_CODEC_H264;
     if (!is_encode) {
         int cr = ipc_connect(s);
         if (cr == -2) RET(VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
@@ -685,7 +742,8 @@ static VAStatus d_query_config(VADriverContextP ctx, VAConfigID id,
     if (entrypoint) *entrypoint = c->entrypoint;
     if (attrs) {
         attrs[0].type = VAConfigAttribRTFormat;
-        attrs[0].value = VA_RT_FORMAT_YUV420;
+        attrs[0].value = (c->profile == VAProfileHEVCMain10) ? VA_RT_FORMAT_YUV420_10
+                                                             : VA_RT_FORMAT_YUV420;
     }
     if (num) *num = 1;
     RET(VA_STATUS_SUCCESS);
@@ -714,12 +772,8 @@ static VAStatus d_create_surfaces(VADriverContextP ctx, int width, int height,
         sf->format = format;
         sf->fd = -1;
         sf->enc_reg_sock = -1;
-        /* Align stride to 64 bytes: CedarX libvencoder times out waiting for
-         * IRQ whenever nStride % 64 == 32 (e.g. 800, 1366/1368/1376, 1440). */
-        sf->stride = (uint32_t)((width + 63) & ~63);
-        uint32_t ah = (uint32_t)((height + 15) & ~15);
-        sf->uv_offset = sf->stride * ah;
-        sf->size = sf->uv_offset + sf->stride * ah / 2;
+        cedar_surface_layout(width, height, is_p010_rt(format),
+                             &sf->stride, &sf->uv_offset, &sf->size, NULL, NULL);
         ids[n] = (VASurfaceID)(slot + 1);
     }
     RET(VA_STATUS_SUCCESS);
@@ -1277,7 +1331,8 @@ static VAStatus d_render_picture(VADriverContextP ctx, VAContextID id,
                         if (pps_id < 0) pps_id = 0;
                         uint8_t hdr[8192];
                         if (!dc->hevc_sps_sent || irap) {
-                            int main10 = dc->hevc_pp.bit_depth_luma_minus8 > 0;
+                            int main10 = (dc->profile == VAProfileHEVCMain10) ||
+                                         (dc->hevc_pp.bit_depth_luma_minus8 > 0);
                             int vn = hevc_write_vps(hdr, sizeof(hdr), &dc->hevc_pp, main10);
                             if (vn > 0 && append_au(dc, hdr, (size_t)vn, 0) < 0)
                                 RET(VA_STATUS_ERROR_ALLOCATION_FAILED);
@@ -1422,7 +1477,8 @@ static void adopt_frame(DSurface *sf, DFrame *f)
                 memcpy(dst, src, y_bytes);
                 memcpy(dst + sf->uv_offset, src + f->uv_offset, uv_bytes);
             } else {
-                uint32_t cw = (uint32_t)sf->width;
+                uint32_t bpp = is_p010_rt(sf->format) ? 2u : 1u;
+                uint32_t cw = (uint32_t)sf->width * bpp;
                 if (cw > f->stride) cw = f->stride;
                 if (cw > sf->stride) cw = sf->stride;
                 for (int r = 0; r < sf->height; r++)
@@ -1724,6 +1780,8 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
     } else {
         m.flags = CEDAR_FLAG_LEASE | (sf->exported_early ? CEDAR_FLAG_ANY_READY : 0);
     }
+    if (dc->profile == VAProfileHEVCMain10 || is_p010_rt(sf->format))
+        m.flags |= CEDAR_FLAG_P010;
     m.payload_len = (uint32_t)dc->au_len;
     int send_rc;
     if (dc->au_len > CEDAR_IPC_INLINE_MAX) {
@@ -1888,8 +1946,9 @@ static VAStatus d_export(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type
          * (Sunshine) renders the NV12 frame into the exported fd via EGL, and
          * the encoder later reads the *same* buffer through sf->fd. A fresh
          * throw-away dma-buf here would make the encoder encode zeros. */
-        uint32_t sz = sf->stride * (uint32_t)((sf->height + 15) & ~15) * 3 / 2;
-        if (sz) size = sz;
+        if (!size)
+            cedar_surface_layout(sf->width, sf->height, is_p010_rt(sf->format),
+                                 &sf->stride, &sf->uv_offset, &size, NULL, NULL);
         sf->fd = cedar_alloc_dmabuf(size);
         if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED);
         sf->size = size;
@@ -1897,9 +1956,10 @@ static VAStatus d_export(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type
     }
     fd = dup(sf->fd);
     if (fd < 0) RET(VA_STATUS_ERROR_OPERATION_FAILED);
+    int p010 = is_p010_rt(sf->format);
     VADRMPRIMESurfaceDescriptor *d = descriptor;
     memset(d, 0, sizeof(*d));
-    d->fourcc = VA_FOURCC_NV12;
+    d->fourcc = p010 ? VA_FOURCC_P010 : VA_FOURCC_NV12;
     d->width = (uint32_t)sf->width;
     d->height = (uint32_t)sf->height;
     d->num_objects = 1;
@@ -1910,19 +1970,19 @@ static VAStatus d_export(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type
      * it and rejects the single-layer NV12 descriptor: "expected 2, got 1"). */
     if (flags & 0x0004u) {
         d->num_layers = 2;
-        d->layers[0].drm_format = 0x20203852; /* DRM_FORMAT_R8   ('R','8') */
+        d->layers[0].drm_format = p010 ? 0x20363152u : 0x20203852u; /* R16 / R8 */
         d->layers[0].num_planes = 1;
         d->layers[0].object_index[0] = 0;
         d->layers[0].offset[0] = 0;
         d->layers[0].pitch[0] = sf->stride;
-        d->layers[1].drm_format = 0x38385247; /* DRM_FORMAT_GR88 ('G','R','8','8') */
+        d->layers[1].drm_format = p010 ? 0x32335247u : 0x38385247u; /* GR1616 / GR88 */
         d->layers[1].num_planes = 1;
         d->layers[1].object_index[0] = 0;
         d->layers[1].offset[0] = sf->uv_offset;
         d->layers[1].pitch[0] = sf->stride;
     } else {
         d->num_layers = 1;
-        d->layers[0].drm_format = 0x3231564e; /* DRM_FORMAT_NV12 */
+        d->layers[0].drm_format = p010 ? 0x30313050u : 0x3231564eu; /* P010 / NV12 */
         d->layers[0].num_planes = 2;
         d->layers[0].object_index[0] = 0;
         d->layers[0].object_index[1] = 0;
@@ -1951,7 +2011,8 @@ static VAStatus d_query_surface_attributes(VADriverContextP ctx, VAConfigID conf
     attrs[0].type = VASurfaceAttribPixelFormat;
     attrs[0].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
     attrs[0].value.type = VAGenericValueTypeInteger;
-    attrs[0].value.value.i = VA_FOURCC_NV12;
+    attrs[0].value.value.i = (c && c->profile == VAProfileHEVCMain10)
+                                 ? (int)VA_FOURCC_P010 : (int)VA_FOURCC_NV12;
     attrs[1].type = VASurfaceAttribMemoryType;
     attrs[1].flags = VA_SURFACE_ATTRIB_GETTABLE | VA_SURFACE_ATTRIB_SETTABLE;
     attrs[1].value.type = VAGenericValueTypeInteger;
@@ -1997,13 +2058,23 @@ static VAStatus d_query_image_formats(VADriverContextP ctx, VAImageFormat *list,
 {
     LOCK();
     (void)ctx;
+    int count = 1;
     if (list) {
         memset(&list[0], 0, sizeof(list[0]));
         list[0].fourcc = VA_FOURCC_NV12;
         list[0].byte_order = VA_LSB_FIRST;
         list[0].bits_per_pixel = 12;
     }
-    *n = 1;
+    if (hevc_main10_enabled()) {
+        if (list) {
+            memset(&list[1], 0, sizeof(list[1]));
+            list[1].fourcc = VA_FOURCC_P010;
+            list[1].byte_order = VA_LSB_FIRST;
+            list[1].bits_per_pixel = 24;
+        }
+        count = 2;
+    }
+    *n = count;
     RET(VA_STATUS_SUCCESS);
 }
 
@@ -2027,8 +2098,9 @@ static VAStatus d_create_image(VADriverContextP ctx, VAImageFormat *format, int 
     DState *s = state(ctx);
     if (!s || !format || !image || width <= 0 || height <= 0)
         RET(VA_STATUS_ERROR_INVALID_PARAMETER);
-    int stride = (width + 63) & ~63;
-    uint32_t size = (uint32_t)stride * (uint32_t)((height + 15) & ~15) * 3 / 2;
+    uint32_t stride = 0, uv_off = 0, size = 0;
+    cedar_surface_layout(width, height, format->fourcc == VA_FOURCC_P010,
+                         &stride, &uv_off, &size, NULL, NULL);
     int slot = -1;
     for (int i = 0; i < MAX_BUFFERS; i++) if (!s->buffers[i].used) { slot = i; break; }
     if (slot < 0) RET(VA_STATUS_ERROR_MAX_NUM_EXCEEDED);
@@ -2053,7 +2125,7 @@ static VAStatus d_create_image(VADriverContextP ctx, VAImageFormat *format, int 
     image->pitches[0] = stride;
     image->pitches[1] = stride;
     image->offsets[0] = 0;
-    image->offsets[1] = (uint32_t)stride * (uint32_t)((height + 15) & ~15);
+    image->offsets[1] = uv_off;
     RET(VA_STATUS_SUCCESS);
 }
 
@@ -2086,12 +2158,15 @@ static VAStatus d_derive_image(VADriverContextP ctx, VASurfaceID id, VAImage *im
     b->num = 1;
     b->data = p;
     b->is_image = 1;
+    uint32_t fourcc = 0, bpp_bits = 0;
+    cedar_surface_layout(sf->width, sf->height, is_p010_rt(sf->format),
+                         NULL, NULL, NULL, &fourcc, &bpp_bits);
     memset(image, 0, sizeof(*image));
     image->image_id = (VAImageID)(slot + 1);
     image->buf = (VABufferID)(slot + 1);
-    image->format.fourcc = VA_FOURCC_NV12;
+    image->format.fourcc = fourcc;
     image->format.byte_order = VA_LSB_FIRST;
-    image->format.bits_per_pixel = 12;
+    image->format.bits_per_pixel = bpp_bits;
     image->width = sf->width;
     image->height = sf->height;
     image->data_size = sf->size;
@@ -2136,10 +2211,12 @@ static VAStatus d_get_image(VADriverContextP ctx, VASurfaceID surface_id, int x,
     uint8_t *dst = b->data;
     uint32_t stride = sf->stride;
     uint32_t uv = sf->uv_offset;
+    uint32_t bpp = is_p010_rt(sf->format) ? 2u : 1u;
+    size_t row_bytes = (size_t)width * bpp;
     for (unsigned int r = 0; r < height && r < (unsigned)sf->height; r++)
-        memcpy(dst + (size_t)r * stride, src + (size_t)r * stride, width);
+        memcpy(dst + (size_t)r * stride, src + (size_t)r * stride, row_bytes);
     for (unsigned int r = 0; r < height / 2 && r < (unsigned)sf->height / 2; r++)
-        memcpy(dst + uv + (size_t)r * stride, src + uv + (size_t)r * stride, width);
+        memcpy(dst + uv + (size_t)r * stride, src + uv + (size_t)r * stride, row_bytes);
     munmap(src, sf->size);
     (void)x; (void)y;
     RET(VA_STATUS_SUCCESS);
@@ -2245,7 +2322,7 @@ VAStatus __vaDriverInit_1_22(VADriverContextP ctx)
     ctx->max_profiles = 8;
     ctx->max_entrypoints = 2;
     ctx->max_attributes = 8;
-    ctx->max_image_formats = 1;
+    ctx->max_image_formats = 2;
     ctx->max_subpic_formats = 1;
     ctx->max_display_attributes = 1;
     ctx->str_vendor = strdup("CedarX A5E resident VA-API");
