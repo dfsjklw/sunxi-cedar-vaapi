@@ -1,3 +1,11 @@
+sunxi-cedar-vaapi (0.1.11) trixie; urgency=medium
+
+  * Align VA surface and image stride to 64 bytes ((width + 63) & ~63) to
+    avoid CedarX libvencoder IRQ timeouts when nStride % 64 == 32 (fixes
+    800x600, 1366/1368/1376x768, 1440x768, etc. on A527/A733).
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 17:30:00 +0800
+
 sunxi-cedar-vaapi (0.1.10) trixie; urgency=medium
 
   * Unregister encoder surfaces from cedar-vad on vaDestroySurfaces to avoid
