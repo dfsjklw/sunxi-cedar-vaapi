@@ -1,3 +1,17 @@
+sunxi-cedar-vaapi (0.1.10) trixie; urgency=medium
+
+  * Unregister encoder surfaces from cedar-vad on vaDestroySurfaces to avoid
+    stale RegSurf/IOMMU entries during dynamic surface churn, and remove
+    unused DSurface.phy / phy_fd / phy_ok fields.
+  * Deduplicate daemon VPU pump loop (3->1), NV12 blit, DMA_BUF_IOCTL_SYNC,
+    AF_UNIX+HELLO connect (3->1), send_reply, VencH264Param/VencBaseConfig
+    init, monotonic timers, timespec deadlines, and cached dma_heap alloc.
+  * Modularize daemon into cedar_vad.c / cedar_vdec.c / cedar_venc.c and
+    compile shim/cedar_encoder.c & shim/cedar_hevc_ps.c as normal
+    translation units (no #include "*.c"). Enable -Wall -Wextra on driver.
+
+ -- dfsjklw <2606945861@qq.com>  Tue, 29 Dec 2026 13:10:00 +0800
+
 sunxi-cedar-vaapi (0.1.9) trixie; urgency=medium
 
   * Remove dead experimental/legacy code: daemon setup_fbm()/hold_picture()

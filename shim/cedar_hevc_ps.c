@@ -36,6 +36,7 @@
 
 #include "cedar_h264_ps.h"
 #include "cedar_hevc_ps.h"
+#include "cedar_hevc_ps.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -83,7 +84,7 @@ static int finish(CedarBSWriter *bs, const uint8_t *raw, uint8_t *buf, size_t bu
     return (int)(4 + ep);
 }
 
-static int hevc_write_vps(uint8_t *buf, size_t buf_size,
+int hevc_write_vps(uint8_t *buf, size_t buf_size,
                    const VAPictureParameterBufferHEVC *pp, int is_main10)
 {
     uint8_t raw[256];
@@ -110,7 +111,7 @@ static int hevc_write_vps(uint8_t *buf, size_t buf_size,
     return finish(&bs, raw, buf, buf_size);
 }
 
-static int hevc_write_sps(uint8_t *buf, size_t buf_size,
+int hevc_write_sps(uint8_t *buf, size_t buf_size,
                    const VAPictureParameterBufferHEVC *pp, int is_main10)
 {
     uint8_t raw[512];
@@ -219,7 +220,7 @@ static void write_scaling_list_data(CedarBSWriter *bs, const VAIQMatrixBufferHEV
     }
 }
 
-static int hevc_iq_usable(const VAIQMatrixBufferHEVC *iq)
+int hevc_iq_usable(const VAIQMatrixBufferHEVC *iq)
 {
     if (!iq) return 0;
     for (int m = 0; m < 6; m++) {
@@ -234,7 +235,7 @@ static int hevc_iq_usable(const VAIQMatrixBufferHEVC *iq)
     return 1;
 }
 
-static int hevc_write_pps(uint8_t *buf, size_t buf_size,
+int hevc_write_pps(uint8_t *buf, size_t buf_size,
                    const VAPictureParameterBufferHEVC *pp, int pps_id,
                    const VAIQMatrixBufferHEVC *iq)
 {
@@ -348,7 +349,7 @@ typedef struct { int poc; int used; } RpsPic;
 static int cmp_desc(const void *a, const void *b) { return ((const RpsPic *)b)->poc - ((const RpsPic *)a)->poc; }
 static int cmp_asc(const void *a, const void *b)  { return ((const RpsPic *)a)->poc - ((const RpsPic *)b)->poc; }
 
-static __attribute__((unused)) int hevc_rewrite_slice_rps(const uint8_t *nal, size_t len, const VAPictureParameterBufferHEVC *pp,
+int hevc_rewrite_slice_rps(const uint8_t *nal, size_t len, const VAPictureParameterBufferHEVC *pp,
                            const uint8_t ref_list[2][15],
                            uint32_t data_byte_offset, uint8_t *out, size_t out_cap, size_t *data_start)
 {
@@ -563,7 +564,7 @@ out:
 }
 
 /* slice_pic_parameter_set_id: first_slice_segment_in_pic_flag, [no_output_of_prior_pics_flag], then the ue(v). */
-static int hevc_peek_pps_id(const uint8_t *nal, size_t len)
+int hevc_peek_pps_id(const uint8_t *nal, size_t len)
 {
     if (!nal || len < 4) return -1;
     int nal_type = (nal[0] >> 1) & 0x3F;

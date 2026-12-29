@@ -42,7 +42,7 @@
 #include "../common/cedar_util.h"
 #include "cedar_h264_ps.h"
 #include "cedar_hevc_ps.h"
-#include "cedar_hevc_ps.c"
+#include "cedar_encoder.h"
 
 #define MAX_CONFIGS 16
 #define MAX_CONTEXTS 16
@@ -116,9 +116,6 @@ typedef struct {
     uint32_t stride;
     uint32_t uv_offset;
     uint8_t *map;          /* mmap of fd, for encode input upload */
-    unsigned long phy;     /* cached VPU physical address of fd (see enc_phys) */
-    int phy_fd;            /* fd the cached phy belongs to, -1 when invalid */
-    int phy_ok;            /* 1 when phy is valid for phy_fd */
     int64_t tokens[32];
     int ntokens;
     int ready;
@@ -202,24 +199,6 @@ static int dbg(void)
     return v;
 }
 
-static int alloc_dmabuf(uint32_t size)
-{
-    int heap = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
-    if (heap < 0) return -1;
-    struct dma_heap_allocation_data data;
-    memset(&data, 0, sizeof(data));
-    data.len = size;
-    data.fd_flags = O_RDWR | O_CLOEXEC;
-    if (ioctl(heap, DMA_HEAP_IOCTL_ALLOC, &data) < 0) {
-        close(heap);
-        return -1;
-    }
-    close(heap);
-    return (int)data.fd;
-}
-
-#include "cedar_encoder.c"
-
 /* -------------------------------------------------------------------------
  * Asynchronous VPU encode queue.
  *
@@ -270,8 +249,12 @@ static void *enc_worker(void *arg)
         g_encq.count--;
         pthread_mutex_unlock(&g_encq.lock);
 
-        /* cedar-vad arbitrates encode and decode internally under cedar_lock. */
-        int rc = enc_frame(job.enc, job.sf, job.coded, job.force_idr);
+        /* cedar-vad arbitrates encode and decode internally. */
+        int rc = enc_frame(job.enc, (int32_t)job.sf->id, job.sf->fd,
+                           job.sf->width, job.sf->height, job.sf->size,
+                           job.sf->stride, job.sf->uv_offset,
+                           &job.sf->enc_reg_sock, job.coded->data,
+                           job.coded->size, job.force_idr, dbg());
 
         pthread_mutex_lock(&g_encq.lock);
         job.coded->status = rc;
@@ -305,13 +288,6 @@ static int encq_push(CedarEnc *enc, DSurface *sf, DBuffer *coded, int force_idr)
     return 0;
 }
 
-static int64_t enc_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 /* How long a client may wait for one VPU encode frame.  Sunshine's session
  * thread must never block forever: the vendor encoder can wedge inside
  * cedardev_ioctl() after a VPU hiccup, and that is what used to show up as
@@ -321,19 +297,16 @@ static int64_t enc_ms(void)
 static int encq_wait(DBuffer *coded)
 {
     if (!coded || !coded->pending) return 0;
-    int64_t deadline = enc_ms() + ENC_WAIT_MS;
+    int64_t deadline = cedar_now_ms() + ENC_WAIT_MS;
     int rc = 0;
     pthread_mutex_lock(&g_encq.lock);
     while (!coded->done) {
-        int64_t remaining = deadline - enc_ms();
+        int64_t remaining = deadline - cedar_now_ms();
         if (remaining <= 0) { rc = -1; break; }
         struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += remaining / 1000;
-        ts.tv_nsec += (remaining % 1000) * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        cedar_realtime_deadline(&ts, (int)remaining);
         if (pthread_cond_timedwait(&g_encq.done, &g_encq.lock, &ts) == ETIMEDOUT &&
-            enc_ms() >= deadline) {
+            cedar_now_ms() >= deadline) {
             rc = -1;
             break;
         }
@@ -403,11 +376,6 @@ static int ipc_recv_to(DState *s, CedarReply *r, int *outfd, int timeout_ms)
     return cedar_ipc_recv(s->sock, r, sizeof(*r), NULL, 0, timeout_ms, outfd);
 }
 
-static int ipc_recv(DState *s, CedarReply *r, int *outfd)
-{
-    return ipc_recv_to(s, r, outfd, -1);
-}
-
 /* Drop the connection and every frame/surface state tied to it.  The next
  * vaEndPicture reconnects and the daemon rebuilds its decoder, which is the
  * only way out of a stream that mis-decoded (missing IDR / stale tokens). */
@@ -473,32 +441,12 @@ static void apply_hello_caps(const CedarReply *r)
 static void probe_caps_once(void)
 {
     if (g_caps_probed) return;
-    const char *paths[] = { CEDAR_IPC_SOCKET, CEDAR_IPC_SOCKET_USER };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-        if (fd < 0) continue;
-        struct sockaddr_un a;
-        memset(&a, 0, sizeof(a));
-        a.sun_family = AF_UNIX;
-        snprintf(a.sun_path, sizeof(a.sun_path), "%s", paths[i]);
-        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
-            CedarMsg m;
-            memset(&m, 0, sizeof(m));
-            m.magic = CEDAR_IPC_MAGIC;
-            m.version = CEDAR_IPC_VERSION;
-            m.op = CEDAR_OP_HELLO;
-            if (cedar_ipc_send(fd, &m, sizeof(m), NULL, 0, -1) == 0) {
-                CedarReply r;
-                memset(&r, 0, sizeof(r));
-                if (cedar_ipc_recv(fd, &r, sizeof(r), NULL, 0, 1000, NULL) == 0 &&
-                    r.status == CEDAR_REPLY_OK) {
-                    apply_hello_caps(&r);
-                    close(fd);
-                    return;
-                }
-            }
-        }
+    CedarReply r;
+    int fd = cedar_ipc_connect_hello(&r, 1000);
+    if (fd >= 0) {
+        apply_hello_caps(&r);
         close(fd);
+        return;
     }
     /* Fallback when cedar-vad is unreachable: inspect DT compatible. */
     cedar_dt_default_caps(&g_dec_max_w, &g_dec_max_h, &g_enc_max_w, &g_enc_max_h);
@@ -508,45 +456,14 @@ static void probe_caps_once(void)
 static int ipc_connect(DState *s)
 {
     if (s->sock >= 0) return 0;
-    const char *paths[] = { CEDAR_IPC_SOCKET, CEDAR_IPC_SOCKET_USER };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
-        if (fd < 0) continue;
-        struct sockaddr_un a;
-        memset(&a, 0, sizeof(a));
-        a.sun_family = AF_UNIX;
-        snprintf(a.sun_path, sizeof(a.sun_path), "%s", paths[i]);
-        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
-            s->sock = fd;
-            CedarMsg m;
-            memset(&m, 0, sizeof(m));
-            m.magic = CEDAR_IPC_MAGIC;
-            m.version = CEDAR_IPC_VERSION;
-            m.op = CEDAR_OP_HELLO;
-            if (ipc_send(s, &m, NULL, 0) == 0) {
-                CedarReply r;
-                int rfd = -1;
-                if (ipc_recv_to(s, &r, &rfd, 1500) == 0) {
-                    if (r.status == 0) {
-                        apply_hello_caps(&r);
-                        for (int j = 0; j < MAX_SURFACES; j++)
-                            s->surfaces[j].registered = 0;
-                        return 0;
-                    }
-                    if (r.status == CEDAR_REPLY_BUSY) {
-                        close(fd);
-                        s->sock = -1;
-                        return -2;   /* admission refused */
-                    }
-                }
-            }
-            close(fd);
-            s->sock = -1;
-        } else {
-            close(fd);
-        }
-    }
-    return -1;
+    CedarReply r;
+    int fd = cedar_ipc_connect_hello(&r, 1500);
+    if (fd < 0) return fd;
+    s->sock = fd;
+    apply_hello_caps(&r);
+    for (int j = 0; j < MAX_SURFACES; j++)
+        s->surfaces[j].registered = 0;
+    return 0;
 }
 
 static DConfig *config(DState *s, VAConfigID id)
@@ -581,7 +498,12 @@ static VAStatus d_terminate(VADriverContextP ctx)
         }
         for (int i = 0; i < MAX_CONTEXTS; i++) {
             if (s->contexts[i].enc) {
-                enc_destroy((CedarEnc *)s->contexts[i].enc);
+                CedarEnc *ce = (CedarEnc *)s->contexts[i].enc;
+                for (int j = 0; j < MAX_SURFACES; j++) {
+                    if (s->surfaces[j].enc_reg_sock == ce->sock)
+                        s->surfaces[j].enc_reg_sock = -1;
+                }
+                enc_destroy(ce);
                 s->contexts[i].enc = NULL;
             }
             if (!stuck) free(s->contexts[i].au);
@@ -636,7 +558,7 @@ static VAStatus d_query_entrypoints(VADriverContextP ctx, VAProfile profile,
         *n = 0;
         RET(VA_STATUS_SUCCESS);
     }
-    int enc = (profile == VAProfileHEVCMain) ? enc_supports(VENC_CODEC_H265) : 1;
+    int enc = (profile == VAProfileHEVCMain) ? enc_supports(VENC_CODEC_H265, dbg()) : 1;
     if (list) {
         list[0] = VAEntrypointVLD;
         *n = 1;
@@ -892,14 +814,22 @@ static void unregister_surface(DState *s, VASurfaceID id, DSurface *sf)
 static void release_surface(DState *s, VASurfaceID id, DSurface *sf)
 {
     unregister_surface(s, id, sf);
+    if (sf->enc_reg_sock >= 0) {
+        for (int i = 0; i < MAX_CONTEXTS; i++) {
+            CedarEnc *ce = (CedarEnc *)s->contexts[i].enc;
+            if (s->contexts[i].used && ce && ce->sock == sf->enc_reg_sock) {
+                enc_unreg_surface(ce, (int32_t)id);
+                break;
+            }
+        }
+        sf->enc_reg_sock = -1;
+    }
     if (sf->leased_token) { release_token(s, sf->leased_token); sf->leased_token = 0; }
     for (int i = 0; i < sf->ntokens; i++) release_token(s, sf->tokens[i]);
     sf->ntokens = 0;
     if (sf->map) { munmap(sf->map, sf->size); sf->map = NULL; }
     if (sf->fd >= 0) close(sf->fd);
     sf->fd = -1;
-    sf->phy_ok = 0;
-    sf->phy_fd = -1;
     sf->ready = 0;
 }
 
@@ -982,7 +912,12 @@ static VAStatus d_destroy_context(VADriverContextP ctx, VAContextID id)
     if (!dc) RET(VA_STATUS_ERROR_INVALID_CONTEXT);
     if (dc->enc) {
         encq_stop();
-        enc_destroy((CedarEnc *)dc->enc);
+        CedarEnc *ce = (CedarEnc *)dc->enc;
+        for (int j = 0; j < MAX_SURFACES; j++) {
+            if (s->surfaces[j].enc_reg_sock == ce->sock)
+                s->surfaces[j].enc_reg_sock = -1;
+        }
+        enc_destroy(ce);
         dc->enc = NULL;
     }
     free(dc->au);
@@ -1465,13 +1400,6 @@ static VAStatus d_render_picture(VADriverContextP ctx, VAContextID id,
 #define SYNC_TIMEOUT_MS 500
 #define SYNC_POLL_US 2000
 
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
-
 static void adopt_frame(DSurface *sf, DFrame *f)
 {
     if (sf->exported_early && sf->fd >= 0) {
@@ -1482,10 +1410,7 @@ static void adopt_frame(DSurface *sf, DFrame *f)
         }
         uint8_t *dst = sf->map;
         if (src != MAP_FAILED && dst) {
-            struct dma_buf_sync sync;
-            memset(&sync, 0, sizeof(sync));
-            sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-            ioctl(f->fd, DMA_BUF_IOCTL_SYNC, &sync);
+            cedar_dmabuf_sync(f->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
             size_t y_bytes = (size_t)sf->stride * (size_t)sf->height;
             size_t uv_bytes = (size_t)sf->stride * (size_t)(sf->height / 2);
             if (sf->stride == f->stride &&
@@ -1504,13 +1429,9 @@ static void adopt_frame(DSurface *sf, DFrame *f)
                     memcpy(dst + sf->uv_offset + (size_t)r * sf->stride,
                            src + f->uv_offset + (size_t)r * f->stride, cw);
             }
-            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-            ioctl(f->fd, DMA_BUF_IOCTL_SYNC, &sync);
-            memset(&sync, 0, sizeof(sync));
-            sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
-            ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
-            sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-            ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
+            cedar_dmabuf_sync(f->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+            cedar_dmabuf_sync(sf->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+            cedar_dmabuf_sync(sf->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
         }
         if (src != MAP_FAILED) munmap(src, f->size);
         close(f->fd);
@@ -1587,7 +1508,7 @@ static VAStatus d_sync_surface(VADriverContextP ctx, VASurfaceID id)
             drop_oldest_token(sf);
             RET(VA_STATUS_ERROR_TIMEDOUT);
         }
-        int64_t deadline = now_ms() + SYNC_TIMEOUT_MS;
+        int64_t deadline = cedar_now_ms() + SYNC_TIMEOUT_MS;
         int poll_us = 1000;
         for (;;) {
             CedarMsg m;
@@ -1601,7 +1522,7 @@ static VAStatus d_sync_surface(VADriverContextP ctx, VASurfaceID id)
                 RET(VA_STATUS_ERROR_OPERATION_FAILED);
             }
             CedarReply r; int rfd = -1;
-            int64_t left = deadline - now_ms();
+            int64_t left = deadline - cedar_now_ms();
             if (left < 0) left = 0;
             int rr = ipc_recv_to(s, &r, &rfd, (int)left);
             if (rr == -2) {
@@ -1626,7 +1547,7 @@ static VAStatus d_sync_surface(VADriverContextP ctx, VASurfaceID id)
                 f->uv_offset = r.uv_offset;
                 break;
             }
-            if (now_ms() > deadline) {
+            if (cedar_now_ms() > deadline) {
                 /* No fallback frame: the exact token does not exist.  Report
                  * it and release the token so the daemon frees the entry. */
                 fprintf(stderr, "cedar_va: vaSyncSurface timeout (surface %u token %lld)\n",
@@ -1753,7 +1674,10 @@ static VAStatus d_end_picture(VADriverContextP ctx, VAContextID id)
          * queue is unavailable (e.g. thread creation failed). */
         sf->enc_buf = dc->coded_buf;
         if (encq_push((CedarEnc *)dc->enc, sf, coded, dc->force_idr) != 0) {
-            if (enc_frame((CedarEnc *)dc->enc, sf, coded, dc->force_idr) != 0)
+            if (enc_frame((CedarEnc *)dc->enc, (int32_t)sf->id, sf->fd,
+                          sf->width, sf->height, sf->size, sf->stride,
+                          sf->uv_offset, &sf->enc_reg_sock, coded->data,
+                          coded->size, dc->force_idr, dbg()) != 0)
                 RET(VA_STATUS_ERROR_ENCODING_ERROR);
         }
         RET(VA_STATUS_SUCCESS);
@@ -1964,7 +1888,7 @@ static VAStatus d_export(VADriverContextP ctx, VASurfaceID id, uint32_t mem_type
          * throw-away dma-buf here would make the encoder encode zeros. */
         uint32_t sz = sf->stride * (uint32_t)((sf->height + 15) & ~15) * 3 / 2;
         if (sz) size = sz;
-        sf->fd = alloc_dmabuf(size);
+        sf->fd = cedar_alloc_dmabuf(size);
         if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED);
         sf->size = size;
         if (sf->ntokens == 0) sf->exported_early = 1;
@@ -2140,7 +2064,7 @@ static VAStatus d_derive_image(VADriverContextP ctx, VASurfaceID id, VAImage *im
     if (!sf->ready && sf->ntokens == 0) {
         /* Encode input / upload surface: give it a dma-buf if it has none. */
         if (sf->fd < 0) {
-            sf->fd = alloc_dmabuf(sf->size);
+            sf->fd = cedar_alloc_dmabuf(sf->size);
             if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED);
         }
     } else if (!sf->ready) {
@@ -2231,19 +2155,15 @@ static VAStatus d_put_image(VADriverContextP ctx, VASurfaceID surface_id, VAImag
     if (!s || !sf || image_id < 1 || image_id > MAX_BUFFERS || !s->buffers[image_id - 1].used)
         RET(VA_STATUS_ERROR_INVALID_IMAGE);
     if (sf->fd < 0) {
-        sf->fd = alloc_dmabuf(sf->size);
+        sf->fd = cedar_alloc_dmabuf(sf->size);
         if (sf->fd < 0) RET(VA_STATUS_ERROR_ALLOCATION_FAILED);
     }
     DBuffer *img = &s->buffers[image_id - 1];
     uint8_t *dst = mmap(NULL, sf->size, PROT_READ | PROT_WRITE, MAP_SHARED, sf->fd, 0);
     if (dst == MAP_FAILED) RET(VA_STATUS_ERROR_OPERATION_FAILED);
-    struct dma_buf_sync sync;
-    memset(&sync, 0, sizeof(sync));
-    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
-    ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    cedar_dmabuf_sync(sf->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
     memcpy(dst, img->data, img->size < sf->size ? img->size : sf->size);
-    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
-    ioctl(sf->fd, DMA_BUF_IOCTL_SYNC, &sync);
+    cedar_dmabuf_sync(sf->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
     munmap(dst, sf->size);
     RET(VA_STATUS_SUCCESS);
 }
@@ -2300,7 +2220,7 @@ VAStatus cedar_va_flush(VADisplay dpy)
     m.op = CEDAR_OP_FLUSH;
     if (ipc_send(s, &m, NULL, 0) < 0) RET(VA_STATUS_ERROR_OPERATION_FAILED);
     CedarReply r; int rfd = -1;
-    if (ipc_recv(s, &r, &rfd) < 0) RET(VA_STATUS_ERROR_OPERATION_FAILED);
+    if (ipc_recv_to(s, &r, &rfd, -1) < 0) RET(VA_STATUS_ERROR_OPERATION_FAILED);
     if (rfd >= 0) close(rfd);
     RET(r.status == 0 ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED);
 }

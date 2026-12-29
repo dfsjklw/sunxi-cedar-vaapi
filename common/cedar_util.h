@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 /*
- * cedar_util.h - Shared IPC, memfd, and Device-Tree capability helpers
+ * cedar_util.h - Shared IPC, memfd, DMA-BUF, timer, and Device-Tree helpers
  * used by both cedar-vad and cedar_drv_video.so.
  */
 #ifndef CEDAR_UTIL_H
@@ -8,12 +8,79 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-heap.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "cedar_ipc.h"
+
+static inline uint64_t cedar_now_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static inline int64_t cedar_now_ms(void)
+{
+    return (int64_t)(cedar_now_ns() / 1000000ull);
+}
+
+static inline void cedar_realtime_deadline(struct timespec *ts, int ms)
+{
+    clock_gettime(CLOCK_REALTIME, ts);
+    ts->tv_sec += ms / 1000;
+    ts->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+static inline int cedar_mutex_lock_ms(pthread_mutex_t *m, int ms)
+{
+    struct timespec ts;
+    cedar_realtime_deadline(&ts, ms);
+    return pthread_mutex_timedlock(m, &ts);
+}
+
+static inline void cedar_dmabuf_sync(int fd, uint64_t flags)
+{
+    if (fd < 0) return;
+    struct dma_buf_sync sync;
+    memset(&sync, 0, sizeof(sync));
+    sync.flags = flags;
+    ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+}
+
+static inline int cedar_alloc_dmabuf(uint32_t size)
+{
+    static int heap_fd = -1;
+    static pthread_mutex_t heap_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&heap_lock);
+    if (heap_fd < 0)
+        heap_fd = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+    int fd = heap_fd;
+    pthread_mutex_unlock(&heap_lock);
+    if (fd < 0) return -1;
+    struct dma_heap_allocation_data data;
+    memset(&data, 0, sizeof(data));
+    data.len = size;
+    data.fd_flags = O_RDWR | O_CLOEXEC;
+    if (ioctl(fd, DMA_HEAP_IOCTL_ALLOC, &data) < 0)
+        return -1;
+    return (int)data.fd;
+}
 
 static inline int cedar_make_memfd(const char *name, const void *data, size_t len)
 {
@@ -123,6 +190,41 @@ static inline int cedar_ipc_recv(int sock, void *hdr, size_t hdr_len,
         return -1;
     }
     return 0;
+}
+
+/* Connect to cedar-vad and complete CEDAR_OP_HELLO.
+ * Returns connected fd >= 0 on OK, -2 on CEDAR_REPLY_BUSY, -1 on error. */
+static inline int cedar_ipc_connect_hello(CedarReply *out_reply, int timeout_ms)
+{
+    const char *paths[] = { CEDAR_IPC_SOCKET, CEDAR_IPC_SOCKET_USER };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+        if (fd < 0) continue;
+        struct sockaddr_un a;
+        memset(&a, 0, sizeof(a));
+        a.sun_family = AF_UNIX;
+        snprintf(a.sun_path, sizeof(a.sun_path), "%s", paths[i]);
+        if (connect(fd, (struct sockaddr *)&a, sizeof(a)) == 0) {
+            CedarMsg m;
+            memset(&m, 0, sizeof(m));
+            m.magic = CEDAR_IPC_MAGIC;
+            m.version = CEDAR_IPC_VERSION;
+            m.op = CEDAR_OP_HELLO;
+            CedarReply r;
+            memset(&r, 0, sizeof(r));
+            if (cedar_ipc_send(fd, &m, sizeof(m), NULL, 0, -1) == 0 &&
+                cedar_ipc_recv(fd, &r, sizeof(r), NULL, 0, timeout_ms, NULL) == 0) {
+                if (out_reply) *out_reply = r;
+                if (r.status == CEDAR_REPLY_OK) return fd;
+                if (r.status == CEDAR_REPLY_BUSY) {
+                    close(fd);
+                    return -2;
+                }
+            }
+        }
+        close(fd);
+    }
+    return -1;
 }
 
 static inline void cedar_dt_default_caps(int *dec_w, int *dec_h,

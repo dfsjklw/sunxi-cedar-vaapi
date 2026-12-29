@@ -70,7 +70,7 @@ static void vpu_lock_init(void)
 
 /* Create the lock file early (daemon startup) so its owner/group is the
  * daemon's, which both VPU users can open. */
-static void vpu_lock_ensure(void)
+static inline void vpu_lock_ensure(void)
 {
     pthread_mutex_lock(&vpu_lock_local);
     vpu_lock_init();
@@ -79,7 +79,7 @@ static void vpu_lock_ensure(void)
 
 /* Returns 1 when the flock was taken, 0 when we proceed without it (other
  * side wedged, or locking unavailable).  Always pair with vpu_lock_release(). */
-static int vpu_lock_acquire(void)
+static inline int vpu_lock_acquire(void)
 {
     pthread_mutex_lock(&vpu_lock_local);
     vpu_lock_init();
@@ -95,7 +95,7 @@ static int vpu_lock_acquire(void)
     return 0;
 }
 
-static void vpu_lock_release(int locked)
+static inline void vpu_lock_release(int locked)
 {
     if (locked && vpu_lock_fd >= 0) flock(vpu_lock_fd, LOCK_UN);
     pthread_mutex_unlock(&vpu_lock_local);

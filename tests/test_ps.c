@@ -10,7 +10,6 @@
 
 #include "cedar_h264_ps.h"
 #include "cedar_hevc_ps.h"
-#include "cedar_hevc_ps.c"
 
 static void test_h264_sps(void)
 {
